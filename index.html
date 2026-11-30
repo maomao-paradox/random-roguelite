@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>随机肉鸽 · 构筑原型</title>
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Sans+SC:wght@300;400;500;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <canvas id="stage"></canvas>
+
+  <!-- ===== 战斗 HUD（13.2） ===== -->
+  <div id="hud">
+    <div class="hud-top">
+      <div class="chip chip-wave">
+        <span class="chip-label">波次</span>
+        <span id="hud-wave" class="chip-value">1</span>
+      </div>
+      <div class="exp-cluster">
+        <div class="exp-meta">
+          <span id="hud-lv" class="lv">Lv.1</span>
+          <span id="exp-text" class="exp-text">0 / 20</span>
+        </div>
+        <div class="exp-bar"><div id="exp-fill" class="exp-fill"></div></div>
+      </div>
+      <div class="chip chip-gold">
+        <span class="chip-label">金币</span>
+        <span id="hud-gold" class="chip-value">0</span>
+      </div>
+    </div>
+
+    <div class="hud-bottom">
+      <div class="vitals">
+        <div class="bar-row">
+          <span class="bar-tag">HP</span>
+          <div class="bar"><div id="hp-fill" class="bar-fill is-hp"></div></div>
+          <span id="hp-text" class="bar-num">0 / 0</span>
+        </div>
+        <div class="bar-row">
+          <span id="res-label" class="bar-tag">怒气</span>
+          <div class="bar"><div id="res-fill" class="bar-fill is-res"></div></div>
+          <span id="res-text" class="bar-num">0 / 0</span>
+        </div>
+      </div>
+
+      <div class="build-strip">
+        <div id="collect-strip" class="collect-strip"></div>
+        <div id="curse-badge" class="curse-badge">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2c-4.4 0-7 2.8-7 6.4 0 2 1 3.2 2.4 4v3.2c0 .8.6 1.4 1.4 1.4h1.4v3.6c0 .6.4 1 1 1h3.4c.6 0 1-.4 1-1v-3.6h1.4c.8 0 1.4-.6 1.4-1.4v-3.2c1.4-.8 2.4-2 2.4-4C19 4.8 16.4 2 12 2z" fill="#E5484D"></path>
+            <circle cx="9.4" cy="9" r="1.6" fill="#0F1115"></circle>
+            <circle cx="14.6" cy="9" r="1.6" fill="#0F1115"></circle>
+          </svg>
+          <span id="curse-num">×0</span>
+        </div>
+      </div>
+
+      <div id="skill-bar" class="skill-bar"></div>
+    </div>
+  </div>
+
+  <!-- ===== 主菜单 ===== -->
+  <section id="screen-menu" class="screen is-open">
+    <div class="menu-inner">
+      <p class="kicker">单机 · 单局制 · 无限波次</p>
+      <h1 class="title">随机肉鸽</h1>
+      <p class="subtitle">随机 roll 属性开局，升级三选一构筑，在诅咒的风险下注里挑战更高波次。</p>
+      <div class="menu-actions">
+        <button id="btn-start" class="btn btn-primary">开始</button>
+        <button id="btn-reset-record" class="btn btn-ghost">清空记录</button>
+      </div>
+      <div class="menu-foot">
+        <p id="record-line" class="record"></p>
+        <ul class="keys">
+          <li><kbd>W A S D</kbd><span>移动</span></li>
+          <li><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd><span>技能</span></li>
+          <li><kbd>Esc</kbd><span>暂停</span></li>
+          <li class="keys-note">自动攻击最近敌人 · 你只需走位与放技能</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== 选职业 ===== -->
+  <section id="screen-class" class="screen">
+    <div class="panel-shell">
+      <header class="panel-head">
+        <h2>选择职业</h2>
+        <p>进入时自动 roll 该职业的属性区间，点击职业卡即确认</p>
+      </header>
+      <div id="class-grid" class="class-grid"></div>
+      <footer class="panel-actions">
+        <button id="btn-reroll-class" class="btn btn-ghost">重 roll</button>
+        <button id="btn-confirm-class" class="btn btn-primary">进入战斗</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- ===== 三选一 ===== -->
+  <section id="screen-levelup" class="screen">
+    <div class="panel-shell is-wide">
+      <header class="panel-head">
+        <h2>升级</h2>
+        <p id="offer-note">选择一张卡继续 · 稀有度越高越罕见</p>
+      </header>
+      <div id="offer-grid" class="offer-grid"></div>
+      <footer class="panel-actions">
+        <button id="btn-offer-reroll" class="btn btn-ghost">重掷</button>
+        <button id="btn-offer-skip" class="btn btn-ghost">跳过</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- ===== 商店 ===== -->
+  <section id="screen-shop" class="screen">
+    <div class="panel-shell is-wide">
+      <header class="panel-head">
+        <h2>补给站</h2>
+        <p>每 3 波开启 · <span id="shop-gold">持有 0 金</span></p>
+      </header>
+      <div id="shop-grid" class="shop-grid"></div>
+      <footer class="panel-actions">
+        <button id="btn-shop-close" class="btn btn-primary">关闭 · 进入下一波</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- ===== 技能替换 ===== -->
+  <section id="screen-replace" class="screen">
+    <div class="panel-shell">
+      <header class="panel-head">
+        <h2>技能槽已满</h2>
+        <p id="replace-title">主动技能最多 3 个</p>
+      </header>
+      <div id="replace-slots" class="replace-slots"></div>
+      <footer class="panel-actions">
+        <button id="btn-replace-abandon" class="btn btn-ghost">放弃新技能</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- ===== 暂停 ===== -->
+  <section id="screen-pause" class="screen">
+    <div class="panel-shell is-narrow">
+      <header class="panel-head">
+        <h2>已暂停</h2>
+        <p>主循环已停止，计时与刷新全部冻结</p>
+      </header>
+      <footer class="panel-actions is-stack">
+        <button id="btn-resume" class="btn btn-primary">继续</button>
+        <button id="btn-pause-restart" class="btn btn-ghost">重新开始</button>
+        <button id="btn-pause-menu" class="btn btn-ghost">回主菜单</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- ===== 死亡结算 ===== -->
+  <section id="screen-result" class="screen">
+    <div class="panel-shell is-wide">
+      <header class="panel-head">
+        <h2>本局结束</h2>
+        <p>构筑复盘 · 关键决策 · 属性快照</p>
+      </header>
+      <div id="result-body" class="result-body"></div>
+      <footer class="panel-actions">
+        <button id="btn-restart" class="btn btn-primary">重新开始</button>
+        <button id="btn-to-menu" class="btn btn-ghost">回主菜单</button>
+      </footer>
+    </div>
+  </section>
+
+  <div id="banner" class="banner"></div>
+  <div id="toast-stack" class="toast-stack"></div>
+  <div id="tip" class="tip"></div>
+
+  <!-- 音效开关（常驻右上角） -->
+  <button id="btn-sound" class="sound-toggle" type="button" aria-pressed="false" title="音效开关">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path class="spk-box" d="M4 9.2h3.6L12 5.4v13.2L7.6 14.8H4z"></path>
+      <path class="spk-w1" d="M15.4 8.6c1.5 1.5 1.5 5.4 0 6.9"></path>
+      <path class="spk-w2" d="M18.2 6.2c2.8 2.9 2.8 8.7 0 11.6"></path>
+      <path class="spk-slash" d="M4.5 4.5l15 15"></path>
+    </svg>
+  </button>
+</div>
+
+<script src="src/config.js"></script>
+<script src="src/utils.js"></script>
+<script src="src/save.js"></script>
+<script src="src/audio.js"></script>
+<script src="src/player.js"></script>
+<script src="src/enemy.js"></script>
+<script src="src/projectile.js"></script>
+<script src="src/skill.js"></script>
+<script src="src/reward.js"></script>
+<script src="src/ui.js"></script>
+<script src="src/main.js"></script>
+</body>
+</html>
