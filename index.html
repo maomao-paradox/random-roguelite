@@ -8,6 +8,14 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<!-- 小窗模式下原窗口的占位提示（游戏本体被搬进置顶小窗） -->
+<div id="pip-standby" class="pip-standby" hidden>
+  <p class="pip-standby-kicker">PICTURE-IN-PICTURE</p>
+  <h3 class="pip-standby-title">游戏正在小窗中运行</h3>
+  <p class="pip-standby-text">小窗会悬浮在其他网页和窗口上方。<br>关闭小窗右上角的 ×，或点下面的按钮，即可回到这里。</p>
+  <button id="btn-pip-return" class="btn btn-ghost" type="button">关闭小窗 · 回到大窗口</button>
+</div>
+
 <div id="app">
   <canvas id="stage"></canvas>
 
@@ -67,9 +75,15 @@
       <p class="kicker">单机 · 单局制 · 无限波次</p>
       <h1 class="title">随机肉鸽</h1>
       <p class="subtitle">随机 roll 属性开局，升级三选一构筑，在诅咒的风险下注里挑战更高波次。</p>
+      <div class="difficulty-picker" aria-label="难度">
+        <span class="difficulty-label">难度</span>
+        <div id="difficulty-grid" class="difficulty-grid"></div>
+      </div>
       <div class="menu-actions">
         <button id="btn-start" class="btn btn-primary">开始</button>
-        <button id="btn-reset-record" class="btn btn-ghost">清空记录</button>
+        <button id="btn-meta" class="btn btn-ghost" type="button">命运殿堂</button>
+        <button id="btn-pip-menu" class="btn btn-ghost" type="button">小窗模式</button>
+        <button id="btn-reset-record" class="btn btn-ghost">清空战绩</button>
       </div>
       <div class="menu-foot">
         <p id="record-line" class="record"></p>
@@ -91,9 +105,24 @@
         <p>进入时自动 roll 该职业的属性区间，点击职业卡即确认</p>
       </header>
       <div id="class-grid" class="class-grid"></div>
+      <p id="class-sigil" class="class-sigil">本局印记：未装备（可在命运殿堂解锁）</p>
       <footer class="panel-actions">
         <button id="btn-reroll-class" class="btn btn-ghost">重 roll</button>
         <button id="btn-confirm-class" class="btn btn-primary">进入战斗</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- ===== 命运殿堂 ===== -->
+  <section id="screen-meta" class="screen">
+    <div class="panel-shell is-wide meta-shell">
+      <header class="panel-head">
+        <h2>命运殿堂</h2>
+        <p>用结算获得的命运碎片解锁开局印记 · <span id="meta-shards">持有 0 碎片</span></p>
+      </header>
+      <div id="meta-grid" class="meta-grid"></div>
+      <footer class="panel-actions">
+        <button id="btn-meta-close" class="btn btn-primary">返回主菜单</button>
       </footer>
     </div>
   </section>
@@ -118,12 +147,41 @@
     <div class="panel-shell is-wide">
       <header class="panel-head">
         <h2>补给站</h2>
-        <p>每 3 波开启 · <span id="shop-gold">持有 0 金</span></p>
+        <p>每 3 波可绕行 · <span id="shop-gold">持有 0 金</span></p>
       </header>
       <div id="shop-grid" class="shop-grid"></div>
       <footer class="panel-actions">
         <button id="btn-shop-close" class="btn btn-primary">关闭 · 进入下一波</button>
       </footer>
+    </div>
+  </section>
+
+  <!-- ===== 波间路线 ===== -->
+  <section id="screen-route" class="screen">
+    <div class="panel-shell is-wide route-shell">
+      <header class="panel-head">
+        <h2>第 <span id="route-wave">1</span> 波已清除</h2>
+        <p id="route-note">选择下一站</p>
+      </header>
+      <div id="route-grid" class="route-grid"></div>
+    </div>
+  </section>
+
+  <!-- ===== 随机事件 ===== -->
+  <section id="screen-event" class="screen">
+    <div class="panel-shell is-wide event-shell">
+      <header class="panel-head event-head">
+        <div id="event-icon" class="event-icon">?</div>
+        <div>
+          <h2 id="event-title">事件</h2>
+          <p id="event-text"></p>
+        </div>
+      </header>
+      <div id="event-grid" class="event-grid"></div>
+      <div id="event-subbar" class="event-subbar" hidden>
+        <button id="event-back" class="btn btn-ghost" type="button">返回商队</button>
+        <button id="event-leave" class="btn btn-primary" type="button">离开商队 · 进入下一波</button>
+      </div>
     </div>
   </section>
 
@@ -141,15 +199,34 @@
     </div>
   </section>
 
-  <!-- ===== 暂停 ===== -->
+  <!-- ===== 暂停（含完整构筑面板） ===== -->
   <section id="screen-pause" class="screen">
-    <div class="panel-shell is-narrow">
+    <div class="panel-shell is-wide pause-shell">
       <header class="panel-head">
         <h2>已暂停</h2>
-        <p>主循环已停止，计时与刷新全部冻结</p>
+        <p id="pause-summary">主循环已停止，计时与刷新全部冻结</p>
       </header>
-      <footer class="panel-actions is-stack">
+      <div class="pause-body">
+        <section class="pause-col">
+          <h4 class="panel-title">角色属性</h4>
+          <div id="pause-stats" class="stat-grid"></div>
+
+          <h4 class="panel-title">技能 <span id="pause-skill-count" class="panel-count"></span></h4>
+          <div id="pause-skills" class="pause-list"></div>
+        </section>
+        <section class="pause-col">
+          <h4 class="panel-title">收藏品 <span id="pause-collect-count" class="panel-count"></span></h4>
+          <div id="pause-collects" class="pause-list pause-chips"></div>
+
+          <h4 class="panel-title">诅咒 <span id="pause-curse-count" class="panel-count"></span></h4>
+          <div id="pause-curses" class="pause-list pause-chips"></div>
+
+          <p class="pause-hint">悬停条目查看细节；触屏设备轻点条目查看</p>
+        </section>
+      </div>
+      <footer class="panel-actions">
         <button id="btn-resume" class="btn btn-primary">继续</button>
+        <button id="btn-pause-pip" class="btn btn-ghost" type="button">小窗继续</button>
         <button id="btn-pause-restart" class="btn btn-ghost">重新开始</button>
         <button id="btn-pause-menu" class="btn btn-ghost">回主菜单</button>
       </footer>
@@ -166,6 +243,7 @@
       <div id="result-body" class="result-body"></div>
       <footer class="panel-actions">
         <button id="btn-restart" class="btn btn-primary">重新开始</button>
+        <button id="btn-result-meta" class="btn btn-ghost">命运殿堂</button>
         <button id="btn-to-menu" class="btn btn-ghost">回主菜单</button>
       </footer>
     </div>
@@ -184,6 +262,14 @@
       <path class="spk-slash" d="M4.5 4.5l15 15"></path>
     </svg>
   </button>
+
+  <!-- 小窗模式（置顶悬浮，Chromium 116+） -->
+  <button id="btn-pip" class="pip-toggle" type="button" title="小窗模式 · 悬浮置顶" aria-label="小窗模式">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="2.8" y="4.6" width="12.2" height="9"></rect>
+      <rect x="9" y="10.4" width="12.2" height="9"></rect>
+    </svg>
+  </button>
 </div>
 
 <script src="src/config.js"></script>
@@ -192,10 +278,13 @@
 <script src="src/audio.js"></script>
 <script src="src/player.js"></script>
 <script src="src/enemy.js"></script>
+<script src="src/crate.js"></script>
+<script src="src/wall.js"></script>
 <script src="src/projectile.js"></script>
 <script src="src/skill.js"></script>
 <script src="src/reward.js"></script>
 <script src="src/ui.js"></script>
+<script src="src/pip.js"></script>
 <script src="src/main.js"></script>
 </body>
 </html>

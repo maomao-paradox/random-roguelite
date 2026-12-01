@@ -351,7 +351,9 @@ RG.audio = (function () {
   function play(name, opts) {
     if (!ready || muted || volume <= 0) return false;
     if (!SPECS[name]) return false;
-    if (document.hidden) return false;
+    /* 小窗开着时主标签页通常是 hidden，但声音仍应留在小窗里 */
+    const pipOn = !!(RG.pip && RG.pip.isActive && RG.pip.isActive());
+    if (document.hidden && !pipOn) return false;
 
     unlock();
     const now = ctx.currentTime;

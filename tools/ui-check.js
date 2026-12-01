@@ -11,7 +11,7 @@ const vm = require('vm');
 const ROOT = path.join(__dirname, '..');
 const FILES = [
   'src/config.js', 'src/utils.js', 'src/save.js', 'src/audio.js', 'src/player.js', 'src/enemy.js',
-  'src/projectile.js', 'src/skill.js', 'src/reward.js', 'src/ui.js', 'src/main.js'
+  'src/crate.js', 'src/projectile.js', 'src/skill.js', 'src/reward.js', 'src/ui.js', 'src/pip.js', 'src/main.js'
 ];
 
 /* ---------------- 迷你 DOM ---------------- */
@@ -105,7 +105,7 @@ function makeCtx() {
     setTransform: noop, clearRect: noop, fillRect: noop, strokeRect: noop,
     beginPath: noop, closePath: noop, moveTo: noop, lineTo: noop, arc: noop,
     ellipse: noop, rect: noop, fill: noop, stroke: noop, save: noop, restore: noop,
-    translate: noop, rotate: noop, scale: noop, fillText: noop,
+    translate: noop, rotate: noop, scale: noop, fillText: noop, setLineDash: noop,
     createRadialGradient: function () { return { addColorStop: noop }; },
     createLinearGradient: function () { return { addColorStop: noop }; },
     fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: '', globalAlpha: 1
@@ -172,6 +172,25 @@ check('boot 成功：canvas / HUD / 菜单就绪', function () {
   assert(nodes['screen-menu']._class.has('is-open'), '主菜单未打开');
   assert(nodes['record-line'].textContent.length > 0, '记录行未渲染');
 });
+check('首页四档难度：普通默认高亮，可切换并回写 game', function () {
+  const grid = nodes['difficulty-grid'];
+  assert(grid, '缺少难度网格');
+  assert(grid.children.length === 4, '难度卡数量 ' + grid.children.length);
+  const names = grid.children.map(function (c) {
+    return c.children[0].textContent;
+  });
+  assert(names.join(',') === '普通,困难,噩梦,地狱', '难度名称 ' + names.join(','));
+  assert(grid.children[0]._class.has('is-on'), '默认未高亮普通');
+  assert(RG.game.difficultyId === 'normal', '默认难度 ' + RG.game.difficultyId);
+  const hell = grid.children[3];
+  hell.click();
+  assert(RG.game.difficultyId === 'hell', '点击地狱未切换，当前 ' + RG.game.difficultyId);
+  assert(RG.game.difficulty.statMult === 2, '地狱倍率 ' + RG.game.difficulty.statMult);
+  assert(grid.children[3]._class.has('is-on'), '地狱卡未高亮');
+  assert(!grid.children[0]._class.has('is-on'), '普通卡仍高亮');
+  grid.children[0].click();
+  assert(RG.game.difficultyId === 'normal', '切回普通失败，当前 ' + RG.game.difficultyId);
+});
 
 console.log('\n[UI-2] 选职业');
 check('点击开始 → 三张职业卡渲染', function () {
@@ -181,6 +200,17 @@ check('点击开始 → 三张职业卡渲染', function () {
   const first = nodes['class-grid'].children[0];
   assert(first._class.has('class-card'), '缺少 class-card 类');
   assert(first._class.has('is-selected'), '默认未选中');
+});
+check('职业卡不预置被动，三职业新被动都在技能池里', function () {
+  nodes['class-grid'].children.forEach(function (card) {
+    let hasInnate = false;
+    walk(card, function (n) { if (n._class.has('class-innate')) hasInnate = true; });
+    assert(!hasInnate, '职业卡仍带常驻被动');
+  });
+  ['melee', 'archer', 'mage'].forEach(function (cls) {
+    const pas = RG.SKILLS.filter(function (s) { return s.cls === cls && s.type === 'passive'; });
+    assert(pas.length >= 3, cls + ' 技能池被动不足 3 个：' + pas.length);
+  });
 });
 check('重 roll 与切换职业', function () {
   const before = JSON.stringify(RG.game.classRolls);
@@ -229,6 +259,26 @@ check('诅咒卡有专用样式与骷髅角标', function () {
   assert(grid.children[0]._class.has('is-curse'), '诅咒卡无 is-curse');
   assert(grid.children[0].children.length >= 2, '诅咒卡缺角标');
 });
+check('升级池固定 3 张：无额外卡、无藏品 / 诅咒，并提示新来源', function () {
+  const p = RG.game.player;
+  p.skills = [];
+  RG.ui.renderOffers({
+    player: p, pendingLegend: 0,
+    offers: [
+      RG.reward.cardFrom('attr', RG.ATTR_UPGRADES[0]),
+      RG.reward.cardFrom('attr', RG.ATTR_UPGRADES[3]),
+      RG.reward.cardFrom('skill', RG.SKILLS[0])
+    ]
+  });
+  const grid = nodes['offer-grid'];
+  assert(grid.children.length === 3, '卡片数 ' + grid.children.length);
+  for (let i = 0; i < grid.children.length; i++) {
+    assert(!grid.children[i]._class.has('is-bonus'), '第 ' + (i + 1) + ' 张卡仍带额外卡样式');
+  }
+  const note = nodes['offer-note'].textContent;
+  assert(note.indexOf('开局只有普攻') >= 0, '缺开局提示：' + note);
+  assert(note.indexOf('藏品 / 诅咒来自波间事件') >= 0, '缺藏品/诅咒来源提示：' + note);
+});
 check('选卡 → 关闭弹窗回到战斗', function () {
   RG.ui.renderOffers(RG.game);
   nodes['offer-grid'].children[0].click();
@@ -263,7 +313,7 @@ check('结算面板含属性 / 构筑 / 决策时间轴', function () {
   p.collectibles.push(RG.COLLECTIBLES[0], RG.COLLECTIBLES[3]);
   p.curseStacks = 2;
   g.timeline = [{ level: 2, text: '选择「锐利之刃」' }, { level: 3, text: '选择「狂战之心」' }];
-  g.recordInfo = { data: { bestWave: 7, bestLevel: 6 }, fresh: true };
+  g.recordInfo = { data: { bestWave: 7, bestLevel: 6 }, fresh: true, shardsEarned: 18, totalShards: 22 };
   RG.ui.renderResult(g);
   const body = nodes['result-body'];
   const text = body.children.map(function (c) { return c._class.toString ? '' : ''; }).join('');
@@ -274,6 +324,7 @@ check('结算面板含属性 / 构筑 / 决策时间轴', function () {
   assert(all.indexOf('关键决策') >= 0, '缺决策时间轴');
   assert(all.some(function (t) { return t.indexOf('诅咒 2 层') >= 0; }), '缺诅咒信息');
   assert(all.some(function (t) { return t.indexOf('新纪录') >= 0; }), '缺纪录行');
+  assert(all.some(function (t) { return t.indexOf('命运碎片 +18') >= 0 && t.indexOf('累计 22') >= 0; }), '缺碎片结算行');
 });
 check('技能替换面板', function () {
   const g = RG.game;
@@ -296,10 +347,43 @@ check('带实体的完整一帧渲染', function () {
   g.projectiles.push({ kind: 'arrow', x: 0, y: 0, dir: 0, life: 1, r: 4, trail: [], owner: 'player', color: '#fff', len: 20, hit: [] });
   g.projectiles.push({ kind: 'fire', x: 10, y: 10, dir: 0, life: 1, r: 11, trail: [], owner: 'player', color: '#F97316', hit: [] });
   g.orbs.push({ x: 20, y: 20, vx: 0, vy: 0, value: 4, life: 5, r: 4 });
+  const box = RG.crate.build(3);
+  box.pos.x = 120; box.pos.y = -60; box.flash = 0.05;
+  g.crates.push(box);
+  const box2 = RG.crate.build(2);
+  box2.pos.x = -160; box2.pos.y = 90; box2.holdT = RG.CFG.crate.openTime * 0.75; box2.inRange = true;
+  g.crates.push(box2);
+
+  /* Boss 预警（冲撞走廊 + 震地圆圈）也要能画 */
+  const bossC = RG.enemy.build('heavy', 5, { boss: true });
+  bossC.pos.x = -60; bossC.pos.y = -80;
+  bossC.bossState.cur = 'charge';
+  bossC.bossState.phase = 'telegraph';
+  bossC.bossState.total = 0.7;
+  bossC.bossState.timer = 0.3;
+  bossC.bossState.dir = 0;
+  g.enemies.push(bossC);
+  const bossS = RG.enemy.build('heavy', 5, { boss: true });
+  bossS.pos.x = 300; bossS.pos.y = 160;
+  bossS.bossState.cur = 'slam';
+  bossS.bossState.phase = 'telegraph';
+  bossS.bossState.total = 0.9;
+  bossS.bossState.timer = 0.6;
+  g.enemies.push(bossS);
   RG.fx.slash(0, 0, 0, Math.PI / 4, 80, '#F97316', false);
   RG.fx.ring(0, 0, 60, '#F59E0B');
   RG.fx.burst(0, 0, '#E5484D', 8, 12);
   RG.fx.text(0, -20, '24', '#fff', 18, true);
+  /* 新技能视觉：连锁闪电折线 / 猎手印记 / 法力护盾 / 爆裂箭弹体 */
+  RG.fx.bolt(-20, 30, 120, -40, '#3B82F6', 0.18);
+  if (g.enemies[0]) { g.enemies[0].markTimer = 4; g.enemies[0].markAmt = 0.25; }
+  g.player.guardTimer = 6;
+  g.player.guardPct = 0.4;
+  g.projectiles.push({ kind: 'arrow', x: 40, y: -30, dir: 0.6, life: 1, r: 4, trail: [], owner: 'player', color: '#FACC15', len: 22, hit: [], splash: 85 });
+  /* 本轮新技能：冲撞前摇走廊 / 环绕彗星 / 追踪箭 */
+  g.player.windup = { timer: 0.28, total: 0.5, dir: 0.4, def: RG.SKILLS.filter(function (s) { return s.id === 'bull_charge'; })[0] };
+  g.player.comet = { timer: 5, angle: 1.1, cd: 0.4, x: 62, y: 24, def: RG.SKILLS.filter(function (s) { return s.id === 'comet'; })[0] };
+  g.projectiles.push({ kind: 'arrow', x: 120, y: 40, dir: 1.2, life: 2, r: 4, trail: [], owner: 'player', color: '#FACC15', len: 24, hit: ['en0'], homing: true, maxHits: 5, speed: 640 });
   g.hurt = 0.2; g.shake = 5; g.curseFlash = 0.3; g.levelFlash = 0.2;
   g.player.stats.hp = g.player.stats.maxHp * 0.2;
   RG.sim.render();
@@ -326,6 +410,189 @@ check('点击切换静音、刷新按钮并写入存档', function () {
   btn.click();
   assert(RG.audio.isMuted() === before, '二次点击未恢复原状态');
   assert(btn._class.has('is-muted') === before, '二次点击后按钮状态不一致');
+});
+
+console.log('\n[UI-8] 暂停：角色面板');
+check('暂停后展示属性 / 技能 / 收藏品 / 诅咒', function () {
+  RG.api.gotoClassSelect();
+  RG.api.confirmClass();
+  const g = RG.game;
+  const p = g.player;
+  p.collectibles.push(RG.COLLECTIBLES[0], RG.COLLECTIBLES[3],
+    RG.COLLECTIBLES.filter(function (c) { return c.id === 'vamp_ring'; })[0]);
+  p.add.regen = 1.2;
+  p.curses.push(RG.CURSES[0], RG.CURSES[1], RG.CURSES[1]);   /* 同名诅咒应合并计数 */
+  p.curseStacks = 3;
+  if (!p.skills.length) {
+    RG.skill.addSkill(p, RG.SKILLS.filter(function (s) { return s.cls === p.classId && s.type === 'active'; })[0], g);
+  }
+  RG.player.recalc(p);
+
+  RG.api.togglePause();
+  assert(g.state === 'PAUSE', '状态 ' + g.state);
+  assert(nodes['screen-pause']._class.has('is-open'), '暂停面板未打开');
+  assert(nodes['pause-summary'].textContent.indexOf('Lv.') >= 0, '摘要行缺失: ' + nodes['pause-summary'].textContent);
+
+  /* 属性：至少 12 格，且关键项都在 */
+  assert(nodes['pause-stats'].children.length >= 12, '属性格 ' + nodes['pause-stats'].children.length);
+  const statText = nodes['pause-stats'].children.map(function (c) {
+    return (c.children[0] && c.children[0]._text) + '=' + (c.children[1] && c.children[1]._text);
+  });
+  ['暴击率', '闪避', '吸血', '反伤', '技能增伤', '受伤倍率'].forEach(function (k) {
+    assert(statText.some(function (t) { return t.indexOf(k + '=') === 0; }), '缺属性 ' + k);
+  });
+  assert(statText.some(function (t) {
+    return t.indexOf('生命/秒=') === 0 && t.indexOf('固定') >= 0 && t.indexOf('百分比') >= 0;
+  }), '暂停面板未区分固定再生与百分比再生: ' + statText.filter(function (t) { return t.indexOf('生命/秒') === 0; }).join(','));
+
+  /* 技能：主动槽 + 被动，meta 里带 CD 与资源消耗 */
+  assert(nodes['pause-skills'].children.length >= 1, '技能行缺失');
+  const skillText = [];
+  walk(nodes['pause-skills'], function (n) { if (n._text) skillText.push(n._text); });
+  assert(skillText.some(function (t) { return t.indexOf('CD ') >= 0; }), '技能行缺 CD 信息');
+
+  /* 收藏品 3 个、诅咒合并成 2 个 chip */
+  assert(nodes['pause-collects'].children.length === 3, '收藏品 chip ' + nodes['pause-collects'].children.length);
+  assert(nodes['pause-curses'].children.length === 2, '诅咒 chip 未合并: ' + nodes['pause-curses'].children.length);
+  assert(nodes['pause-curse-count'].textContent.indexOf('3') >= 0, '诅咒层数文案 ' + nodes['pause-curse-count'].textContent);
+  assert(nodes['pause-collect-count'].textContent.indexOf('3') >= 0, '收藏品计数 ' + nodes['pause-collect-count'].textContent);
+});
+check('悬停技能 / 收藏品 / 诅咒显示细节 tooltip', function () {
+  const oldTimeout = sandbox.setTimeout;
+  sandbox.setTimeout = function (fn) { fn(); return 0; };   /* 让 300ms 延迟立即生效 */
+  try {
+    const tipText = function () {
+      const out = [];
+      walk(nodes['tip'], function (n) { if (n._text) out.push(n._text); });
+      return out;
+    };
+
+    nodes['pause-collects'].children[0].dispatch('mouseenter', { clientX: 240, clientY: 300 });
+    assert(nodes['tip']._class.has('is-on'), '收藏品悬停未出现 tooltip');
+    const t1 = tipText();
+    assert(t1.indexOf('吸血鬼之牙') >= 0, 'tooltip 标题不对: ' + t1[0]);
+    assert(t1.some(function (t) { return t.indexOf('吸血') >= 0 && t.indexOf('+') === 0; }), '收藏品效果行缺失');
+
+    nodes['pause-curses'].children[0].dispatch('mouseenter', { clientX: 240, clientY: 300 });
+    const t2 = tipText();
+    assert(t2.indexOf(RG.CURSES[0].name) >= 0, '诅咒 tooltip 标题不对: ' + (t2[0] || ''));
+    assert(t2.some(function (t) { return t.indexOf('最大生命 -25%') >= 0; }), '诅咒负面行缺失');
+    assert(t2.some(function (t) { return t.indexOf('攻击力 +20%') >= 0; }), '诅咒正面行缺失');
+
+    /* v1.1：被动不再固定占第一行，技能列表从主动技能开始 */
+    nodes['pause-skills'].children[0].dispatch('mouseenter', { clientX: 240, clientY: 300 });
+    const t3 = tipText();
+    assert(t3.length >= 3, '技能 tooltip 内容过少');
+    assert(t3.some(function (t) { return t.indexOf('CD') >= 0 && t.indexOf('undefined') < 0; }), '技能 meta 异常: ' + t3.join('|'));
+
+    nodes['pause-collects'].children[0].dispatch('mouseleave');
+    assert(!nodes['tip']._class.has('is-on'), '移出后 tooltip 未隐藏');
+  } finally {
+    sandbox.setTimeout = oldTimeout;
+  }
+});
+check('继续 → 关闭面板回到战斗', function () {
+  nodes['btn-resume'].click();
+  assert(RG.game.state === 'BATTLE', '状态 ' + RG.game.state);
+  assert(!nodes['screen-pause']._class.has('is-open'), '暂停面板未关闭');
+  assert(nodes['hud']._class.has('is-on'), 'HUD 未恢复');
+});
+
+console.log('\n[UI-9] 命运殿堂 / 波间路线 / 随机事件');
+check('命运殿堂：6 张印记卡、碎片数、解锁按钮与装备态', function () {
+  sandbox.localStorage.removeItem('rg_roguelite_v1');
+  RG.Save.record({ wave: 3, level: 5, kills: 0, eliteKills: 1, classId: 'melee', collectibles: [], curseStacks: 0 });
+  RG.api.gotoMeta();
+  assert(RG.game.state === 'META', '状态 ' + RG.game.state);
+  assert(nodes['screen-meta']._class.has('is-open'), '命运殿堂未打开');
+  assert(nodes['meta-grid'].children.length === 6, '印记卡 ' + nodes['meta-grid'].children.length);
+  assert(nodes['meta-shards'].textContent.indexOf('18') >= 0, '碎片文案 ' + nodes['meta-shards'].textContent);
+
+  const first = nodes['meta-grid'].children[0];
+  assert(first.children.length >= 2, '印记卡结构不足');
+  const btn = first.children[1].children[0];
+  assert(btn && btn.textContent.indexOf('解锁') >= 0, '首张印记缺解锁按钮');
+  btn.click();
+  assert(RG.Save.load().unlocked.iron_heart === true, '点击未解锁铁心护符');
+  assert(RG.Save.load().sigil === 'iron_heart', '解锁后未自动装备');
+  assert(RG.Save.load().shards === 6, '解锁后碎片应为 6');
+  assert(nodes['meta-grid'].children[0]._class.has('is-on'), '装备态未高亮');
+});
+
+check('关闭殿堂 → 选职业页显示本局印记', function () {
+  nodes['btn-meta-close'].click();
+  assert(RG.game.state === 'MENU', '关闭后应回主菜单');
+  nodes['btn-start'].click();
+  assert(RG.game.state === 'CLASS_SELECT', '未进入选职业');
+  assert(nodes['class-sigil'].textContent.indexOf('铁心护符') >= 0 &&
+    nodes['class-sigil'].textContent.indexOf('致命伤') >= 0, '选职业页未显示印记: ' + nodes['class-sigil'].textContent);
+});
+
+check('路线面板：两张卡、稳推 / 绕路配色与点击结算', function () {
+  nodes['btn-confirm-class'].click();
+  const g = RG.game;
+  g.wave = 3;
+  g.state = 'BATTLE';
+  g.player.gold = 0;
+  RG.sim.openRoute();
+  assert(g.state === 'ROUTE', '状态 ' + g.state);
+  assert(nodes['screen-route']._class.has('is-open'), '路线屏未打开');
+  assert(nodes['route-grid'].children.length === 2, '路线卡 ' + nodes['route-grid'].children.length);
+  assert(nodes['route-grid'].children[0]._class.has('route-safe'), '稳推卡配色');
+  assert(nodes['route-grid'].children[1]._class.has('route-shop'), '第 3 波绕路卡应为补给站');
+  const texts = [];
+  walk(nodes['route-grid'], function (n) { if (n._text) texts.push(n._text); });
+  assert(texts.indexOf('继续深入') >= 0 && texts.indexOf('绕行补给站') >= 0, '路线卡标题缺失: ' + texts.join('|'));
+  nodes['route-grid'].children[0].click();
+  assert(g.state === 'BATTLE' && g.wave === 4, '点击稳推未进入第 4 波');
+  assert(g.player.gold === 10, '稳推金币 ' + g.player.gold);
+});
+
+check('事件面板：三张选项卡、置灰态与选择后回战斗', function () {
+  const g = RG.game;
+  g.wave = 2;
+  g.state = 'BATTLE';
+  RG.sim.openRoute();
+  assert(g.state === 'ROUTE', '状态 ' + g.state);
+  nodes['route-grid'].children[1].click();
+  assert(g.state === 'EVENT', '点击事件卡后状态 ' + g.state);
+  assert(nodes['screen-event']._class.has('is-open'), '事件屏未打开');
+  assert(nodes['event-grid'].children.length === 3, '事件选项 ' + nodes['event-grid'].children.length);
+  assert(nodes['event-title'].textContent.length > 0 && nodes['event-text'].textContent.length > 0, '事件文案缺失');
+  assert(nodes['event-grid'].children[0]._class.has('event-option'), '选项缺 event-option 类');
+
+  g.player.gold = 0;
+  g.player.stats.hp = 1;
+  g.currentEvent = RG.EVENTS.filter(function (e) { return e.id === 'blood_altar'; })[0];
+  RG.ui.renderEvent(g);
+  assert(nodes['event-grid'].children[0]._class.has('is-disabled'), '生命 1 时以血换宝应置灰');
+  assert(!nodes['event-grid'].children[2]._class.has('is-disabled'), '免费治疗选项不应置灰');
+  const bloodTexts = [];
+  walk(nodes['event-grid'].children[0], function (n) { if (n._text) bloodTexts.push(n._text); });
+  assert(bloodTexts.some(function (t) { return t.indexOf('风险：') >= 0 && t.indexOf('本次诅咒概率') >= 0 && t.indexOf('祭坛失效') >= 0; }),
+    '血祭风险行缺失：' + bloodTexts.join(' | '));
+
+  const caravan = RG.EVENTS.filter(function (e) { return e.id === 'lost_caravan'; })[0];
+  g.player.gold = 0;
+  g.player.stats.hp = g.player.stats.maxHp;
+  g.currentEvent = caravan;
+  RG.ui.renderEvent(g);
+  assert(!nodes['event-grid'].children[0]._class.has('is-disabled'), '杀光商队不应因 0 金币置灰');
+  const caravanTexts = [];
+  walk(nodes['event-grid'].children[0], function (n) { if (n._text) caravanTexts.push(n._text); });
+  assert(caravanTexts.some(function (t) { return t.indexOf('满载之祸') >= 0; }), '商队卡未提示必得诅咒：' + caravanTexts.join(' | '));
+
+  const stone = RG.EVENTS.filter(function (e) { return e.id === 'name_stone'; })[0];
+  g.player.skills = [];
+  g.currentEvent = stone;
+  RG.ui.renderEvent(g);
+  assert(nodes['event-grid'].children[0]._class.has('is-disabled'), '无主动技能时石碑升级应置灰');
+  const stoneTexts = [];
+  walk(nodes['event-grid'].children[0], function (n) { if (n._text) stoneTexts.push(n._text); });
+  assert(stoneTexts.some(function (t) { return t.indexOf('需要至少 1 个主动技能') >= 0; }), '石碑技能不足提示缺失：' + stoneTexts.join(' | '));
+
+  nodes['event-grid'].children[2].click();
+  assert(g.state === 'BATTLE', '选择事件后应回战斗，实际 ' + g.state);
 });
 
 console.log('\n=========================================');

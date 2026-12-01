@@ -78,10 +78,21 @@ RG.U = (function () {
 
   function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
 
+  /* 点到线段的距离：冲撞走廊判定用 */
+  function pointSegDist(px, py, ax, ay, bx, by) {
+    const abx = bx - ax, aby = by - ay;
+    const len2 = abx * abx + aby * aby;
+    if (len2 <= 0.0001) return dist(px, py, ax, ay);
+    let t = ((px - ax) * abx + (py - ay) * aby) / len2;
+    t = clamp(t, 0, 1);
+    return dist(px, py, ax + abx * t, ay + aby * t);
+  }
+
   return {
     rand: rand, randFloat: randFloat, randInt: randInt, chance: chance, pick: pick,
     weightedPick: weightedPick, clamp: clamp, round: round, dist: dist, dist2: dist2,
     norm: norm, angleTo: angleTo, angleDiff: angleDiff, inCone: inCone, uid: uid,
-    fmt: fmt, pct: pct, shuffle: shuffle, expNeed: expNeed, easeOutCubic: easeOutCubic
+    fmt: fmt, pct: pct, shuffle: shuffle, expNeed: expNeed, easeOutCubic: easeOutCubic,
+    pointSegDist: pointSegDist
   };
 })();

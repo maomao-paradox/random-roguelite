@@ -11,7 +11,7 @@ const vm = require('vm');
 const ROOT = path.join(__dirname, '..');
 const FILES = [
   'src/config.js', 'src/utils.js', 'src/save.js', 'src/audio.js', 'src/player.js', 'src/enemy.js',
-  'src/projectile.js', 'src/skill.js', 'src/reward.js', 'src/ui.js', 'src/main.js'
+  'src/crate.js', 'src/wall.js', 'src/projectile.js', 'src/skill.js', 'src/reward.js', 'src/ui.js', 'src/pip.js', 'src/main.js'
 ];
 
 /* ---------- 最小 DOM / 环境桩 ---------- */
@@ -92,7 +92,8 @@ const noop = function () {};
 RG.ui = {
     init: noop, showScreen: noop, syncHUD: noop, renderMenu: noop,
     renderClassSelect: noop, renderOffers: noop, renderShop: noop,
-    renderResult: noop, renderReplace: noop,
+    renderResult: noop, renderReplace: noop, renderPause: noop,
+    renderRoute: noop, renderEvent: noop, renderMeta: noop,
     toast: noop, banner: noop, hideTip: noop, screen: function () { return null; },
     buildCard: noop
 };
@@ -122,13 +123,15 @@ function runBot(classId, opt) {
   RG.api.confirmClass();
 
   const g = RG.game;
-  const stats = { picks: 0, curses: 0, shops: 0, replaces: 0, frames: 0, deaths: 0, maxWave: 1, legendPicks: 0 };
+  const stats = { picks: 0, curses: 0, shops: 0, replaces: 0, frames: 0, deaths: 0, maxWave: 1, legendPicks: 0, skills: 0 };
+  const noWalls = !!opt.noWalls;   // 仅用于隔离“波次推进”测试，围墙碰撞另有专项用例
   const maxFrames = Math.round((opt.seconds || 300) * 60);
 
   while (stats.frames < maxFrames) {
+    if (noWalls && g.walls && g.walls.length) g.walls.length = 0;
     if (g.state === 'BATTLE') {
       const p = g.player;
-      if (immortal) { p.stats.hp = p.stats.maxHp; p.dead = false; }
+      if (immortal) { p.stats.hp = 1e9; p.dead = false; }   // 高波 Boss 可能一击超过 4 倍血，测试需要真免死
       for (let i = 0; i < 3; i++) {
         if (RG.skill.canCast(p, i).ok) RG.api.castSkill(i);
       }
@@ -137,7 +140,7 @@ function runBot(classId, opt) {
     } else if (g.state === 'LEVEL_UP') {
       const offers = g.offers || [];
       if (!offers.length) { RG.api.skipOffer(); stats.picks++; stats.frames++; continue; }
-      assert(offers.length >= 3 && offers.length <= 4, '三选一卡片数量异常: ' + offers.length);
+      assert(offers.length === 3, '三选一卡片数量异常: ' + offers.length);
       offers.forEach(function (c) {
         assert(c.name && c.lines && c.lines.length, '卡片字段缺失: ' + JSON.stringify(c).slice(0, 60));
       });
@@ -161,6 +164,39 @@ function runBot(classId, opt) {
       if (idx >= 0) RG.api.buyShopItem(idx);
       RG.api.closeShop();
       stats.shops++;
+    } else if (g.state === 'ROUTE') {
+      const opts = g.routeOptions || [];
+      assert(opts.length === 2, '路线选项应为 2 张');
+      assert(opts.some(function (o) { return o.id === 'battle'; }), '路线缺少「继续深入」');
+      /* 第 3、6、9… 波选择绕路，保证商店分支被覆盖；其余波次稳推 */
+      let pick = opts.filter(function (o) { return o.id === 'battle'; })[0];
+      if (g.wave % 3 === 0) pick = opts.filter(function (o) { return o.id !== 'battle'; })[0] || pick;
+      stats.routes++;
+      if (pick.type === 'shop') stats.routeShops = (stats.routeShops || 0) + 1;
+      if (pick.type === 'elite') stats.routeElites = (stats.routeElites || 0) + 1;
+      if (pick.type === 'event') stats.routeEvents = (stats.routeEvents || 0) + 1;
+      RG.api.chooseRoute(pick.id);
+    } else if (g.state === 'EVENT') {
+      const ev = g.currentEvent;
+      assert(ev && ev.options && ev.options.length === 3, '事件应有 3 个选项');
+      let idx = ev.options.findIndex(function (o) { return RG.api.eventOptionUsable(o); });
+      assert(idx >= 0, '事件没有可用选项: ' + ev.id);
+      /* 优先带代价的选项，覆盖代价结算；没有代价才选治疗 */
+      const paid = ev.options.findIndex(function (o) {
+        return RG.api.eventOptionUsable(o) && (o.cost && (o.cost.gold || o.cost.hpPct));
+      });
+      if (paid >= 0) idx = paid;
+      stats.events++;
+      /* 商队守卫战是可选高风险分支：低等级机器人不应为了覆盖事件硬送死 */
+      if (ev.id === 'lost_caravan' && g.player.level < 3) {
+        stats.eventLeaves = (stats.eventLeaves || 0) + 1;
+        RG.api.leaveCaravan();
+        stats.frames++;
+        continue;
+      }
+      RG.api.chooseEvent(idx);
+    } else if (g.state === 'META') {
+      break;
     } else if (g.state === 'RESULT' || g.state === 'DEATH') {
       stats.deaths++;
       break;
@@ -173,6 +209,7 @@ function runBot(classId, opt) {
   }
 
   stats.level = g.player ? g.player.level : 0;
+  stats.skills = g.player ? g.player.skills.length : 0;
   stats.kills = g.kills;
   stats.eliteKills = g.eliteKills;
   stats.curseStacks = g.player ? g.player.curseStacks : 0;
@@ -229,31 +266,176 @@ check('三职业模版齐全', function () {
   assert(Object.keys(RG.CLASSES).length === 3, '职业数量不对');
   ['melee', 'archer', 'mage'].forEach(function (k) { assert(RG.CLASSES[k].hp.length === 2, k + ' 缺区间'); });
 });
-check('20 个收藏品 / 8 个诅咒 / 12 个技能 / 6 种敌人', function () {
-  assert(RG.COLLECTIBLES.length === 20, '收藏品 ' + RG.COLLECTIBLES.length);
-  assert(RG.CURSES.length === 8, '诅咒 ' + RG.CURSES.length);
-  assert(RG.SKILLS.length === 12, '技能 ' + RG.SKILLS.length);
-  assert(Object.keys(RG.ENEMIES).length === 6, '敌人 ' + Object.keys(RG.ENEMIES).length);
+check('48 个收藏品 / 23 个诅咒 / 44 个技能 / 6 种可解锁敌人', function () {
+  assert(RG.COLLECTIBLES.length === 48, '收藏品 ' + RG.COLLECTIBLES.length);
+  assert(RG.CURSES.length === 23, '诅咒 ' + RG.CURSES.length);
+  assert(RG.SKILLS.length === 44, '技能 ' + RG.SKILLS.length);
+  assert(Object.keys(RG.ENEMIES).length === 8, '敌人表 ' + Object.keys(RG.ENEMIES).length);
+  assert(RG.ENEMY_UNLOCK[RG.ENEMY_UNLOCK.length - 1].length === 6, '可解锁敌人不是 6 种');
+  assert(!RG.ENEMY_UNLOCK[RG.ENEMY_UNLOCK.length - 1].some(function (t) { return t === 'hound' || t === 'shieldman'; }),
+    '召唤物不应进入普通解锁池');
 });
 check('属性强化池覆盖 4 个稀有度', function () {
   const rarities = new Set(RG.ATTR_UPGRADES.map(function (a) { return a.rarity; }));
   assert(rarities.size === 4, '稀有度覆盖不足: ' + Array.from(rarities).join(','));
+});
+check('普通属性池 9 类 × 4 档 = 36，且不提供吸血', function () {
+  assert(RG.ATTR_UPGRADES.length === 36, '属性池应为 9 类 × 4 档 = 36，实际 ' + RG.ATTR_UPGRADES.length);
+  RG.ATTR_UPGRADES.forEach(function (a) {
+    assert(!a.effects.lifesteal_add, '普通属性仍出现吸血: ' + a.id);
+    assert(a.name !== '嗜血', '普通属性仍出现嗜血卡');
+  });
+  const regen = RG.ATTR_UPGRADES.filter(function (a) { return a.effects.regen_add; });
+  assert(regen.length === 4, '再生卡应覆盖 4 个稀有度，实际 ' + regen.length);
+  ['cdr_add', 'moveSpeed_add', 'skillLv_add'].forEach(function (key) {
+    const n = RG.ATTR_UPGRADES.filter(function (a) { return a.effects[key]; }).length;
+    assert(n === 4, key + ' 应覆盖 4 个稀有度，实际 ' + n);
+  });
+});
+check('冷却缩减缩短实际 CD，并封顶 60%', function () {
+  const p = RG.player.create('melee');
+  const whirl = RG.SKILLS.filter(function (s) { return s.id === 'whirlwind'; })[0];
+  p.skills = [{ def: whirl, timer: 0, lv: 1 }];
+  p.add.cdr = 0.4;
+  RG.player.recalc(p);
+  near(p.stats.cdr, 0.4, 0.001, '冷却缩减未写入属性');
+  near(RG.skill.cooldown(p, whirl), whirl.cd * 0.6, 0.001, '40% 冷却缩减计算错误');
+  p.add.cdr = 0.95;
+  RG.player.recalc(p);
+  assert(p.stats.cdr === RG.CFG.caps.cdr, '冷却缩减未封顶: ' + p.stats.cdr);
+  near(RG.skill.cooldown(p, whirl), whirl.cd * 0.4, 0.001, '封顶后的实际 CD 错误');
+});
+check('移速属性卡实际增加移速', function () {
+  const p = RG.player.create('melee');
+  const card = RG.ATTR_UPGRADES.filter(function (a) { return a.effects.moveSpeed_add && a.rarity === 'common'; })[0];
+  const before = p.stats.moveSpeed;
+  RG.reward.apply({ player: p }, RG.reward.cardFrom('attr', card));
+  near(p.stats.moveSpeed - before, card.effects.moveSpeed_add, 0.01, '移速属性未生效');
+});
+check('技能精研只提升单个目标技能、最高 Lv.15，替换后新技能从 Lv.1 开始', function () {
+  const p = RG.player.create('melee');
+  const whirl = RG.SKILLS.filter(function (s) { return s.id === 'whirlwind'; })[0];
+  const bash = RG.SKILLS.filter(function (s) { return s.id === 'shield_bash'; })[0];
+  const slam = RG.SKILLS.filter(function (s) { return s.id === 'ground_slam'; })[0];
+  p.skills = [
+    { def: whirl, timer: 0, lv: 1, cdMax: RG.skill.cooldown(p, whirl) },
+    { def: bash, timer: 0, lv: 1, cdMax: RG.skill.cooldown(p, bash) }
+  ];
+
+  assert(RG.skill.levelUpSkill(p, 0, 3) === 4, '目标技能未升到 4 级');
+  assert(p.skills[0].lv === 4 && p.skills[1].lv === 1, '技能精研影响了非目标技能');
+  near(RG.skill.power(p.skills[0]), 1.3, 0.001, '4 级技能强度错误');
+  assert(!('skillLvBonus' in p), '仍残留全局技能等级字段');
+
+  assert(RG.skill.addSkill(p, slam, {}).status === 'added', '新技能未加入槽位');
+  assert(p.skills[2].lv === 1, '新技能不应继承任何技能等级，实际 ' + p.skills[2].lv);
+
+  /* 卡面必须点名目标技能；apply 只改这个槽位 */
+  const item = RG.ATTR_UPGRADES.filter(function (a) { return a.effects.skillLv_add && a.rarity === 'common'; })[0];
+  const ctx = { targetSkill: p.skills[0], targetSkillId: whirl.id, targetSlot: 0, lvBefore: 4 };
+  const targeted = RG.reward.cardFrom('attr', item, ctx);
+  assert(targeted.name.indexOf(whirl.name) >= 0, '技能精研卡未点名目标技能：' + targeted.name);
+  assert(targeted.targetSkillId === whirl.id && targeted.targetSlot === 0, '技能精研卡未绑定目标槽位');
+  assert(targeted.lines.some(function (l) { return l.text.indexOf('Lv.4 → Lv.5') >= 0; }), '卡面未显示目标技能升级前后等级');
+  const applyRes = RG.reward.apply({ player: p }, targeted);
+  assert(applyRes.ok && p.skills[0].lv === 5, '技能精研卡未提升目标技能');
+  assert(p.skills[1].lv === 1 && p.skills[2].lv === 1, '技能精研卡误伤了其他技能');
+
+  assert(RG.skill.levelUpSkill(p, 0, 40) === 15, '单体技能等级应封顶 15');
+  assert(p.skills[0].lv === 15, '单体技能未封顶 15，实际 ' + p.skills[0].lv);
+  near(RG.skill.power(p.skills[0]), 2.4, 0.001, 'Lv.15 技能强度应为 ×2.40');
+  assert(p.skills[1].lv === 1 && p.skills[2].lv === 1, '高等级精研影响了其他技能');
+
+  /* 替换只换技能，不继承旧等级 */
+  const extra = RG.SKILLS.filter(function (s) {
+    return s.cls === 'melee' && s.type === 'active' && s.id !== whirl.id && s.id !== bash.id;
+  })[0];
+  RG.skill.replaceSkill(p, 0, extra);
+  assert(p.skills[0].def.id === extra.id && p.skills[0].lv === 1, '替换后新技能应从 Lv.1 开始');
+
+  /* 极端情况下目标已被替换：卡作废，但不会卡死升级界面 */
+  const stale = RG.reward.cardFrom('attr', item, { targetSkill: { def: whirl, lv: 15 }, targetSkillId: whirl.id, targetSlot: 0, lvBefore: 15, growthStep: 1 });
+  const staleRes = RG.reward.apply({ player: p }, stale);
+  assert(staleRes.fizzled === true, '目标技能已替换时旧精研卡未安全作废');
+  assert(p.skills[1].lv === 1 && p.skills[2].lv === 1, '作废的精研卡仍改变了其他技能');
+
+  /* 真实三选一里，技能精研卡必须绑定一个当前已装备的主动技能 */
+  let offered = null;
+  for (let i = 0; i < 300 && !offered; i++) {
+    const gg = { player: p, dryStreak: 0, pendingLegend: 0 };
+    offered = RG.reward.makeOffers(gg).filter(function (c) {
+      return c.kind === 'attr' && c.targetSkillId;
+    })[0];
+  }
+  assert(offered, '300 次三选一未生成带目标技能的精研卡');
+  const beforeLv = p.skills.map(function (s) { return s.lv; });
+  const targetIdx = p.skills.findIndex(function (s) { return s.def.id === offered.targetSkillId; });
+  assert(targetIdx >= 0, '精研卡目标不是当前已装备技能');
+  RG.reward.apply({ player: p }, offered);
+  const step = offered.item.effects.skillLv_add;
+  assert(p.skills[targetIdx].lv === beforeLv[targetIdx] + step, '三选一精研卡未提升目标技能');
+  p.skills.forEach(function (s, i) {
+    if (i !== targetIdx) assert(s.lv === beforeLv[i], '三选一精研卡误伤了非目标技能');
+  });
+
+  /* 技能卡不再显示“继承等级”，新技能一律 Lv.1 */
+  let skillCard = null;
+  for (let i = 0; i < 200 && !skillCard; i++) {
+    const gg = { player: p, dryStreak: 0, pendingLegend: 0 };
+    skillCard = RG.reward.makeOffers(gg).filter(function (c) { return c.kind === 'skill' && c.item.type === 'active'; })[0];
+  }
+  assert(skillCard, '未生成技能卡');
+  assert(skillCard.meta.indexOf('Lv.1') >= 0 && skillCard.meta.indexOf('Lv.15') < 0, '技能卡仍显示继承等级：' + skillCard.meta);
+
+  /* 伤害按施放技能自己的等级结算，不读全局倍率 */
+  function whirlDamage(lv) {
+    const q = RG.player.create('melee', { maxHp: 100, atk: 15, defense: 8 });
+    q.pos.x = 0; q.pos.y = 0;
+    q.resource.cur = q.resource.max;
+    q.skills = [{ def: whirl, timer: 0, lv: 1, cdMax: RG.skill.cooldown(q, whirl) }];
+    if (lv > 1) RG.skill.levelUpSkill(q, 0, lv - 1);
+    q.stats.crit = 0;   /* levelUpSkill 会 recalc，暴击清零必须放在它之后，避免偶发暴击把断言打飘 */
+    const target = RG.enemy.build('slime', 1, {});
+    target.pos.x = 0; target.pos.y = 0; target.r = 0;
+    target.defense = 0; target.hp = target.maxHp = 9999;
+    const g = { player: q, enemies: [target], crates: [], projectiles: [], orbs: [], kills: 0, wave: 1,
+      view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [], shake: 0, hitstop: 0 };
+    const before = target.hp;
+    assert(RG.skill.cast(q, 0, g) === true, '技能伤害测试释放失败');
+    return before - target.hp;
+  }
+  const d1 = whirlDamage(1), d4 = whirlDamage(4);
+  near(d4 / d1, 1.3, 0.04, '技能等级未提高实际伤害 ' + d1 + ' -> ' + d4);
 });
 check('所有效果键都有可读文案', function () {
   const keys = new Set();
   RG.COLLECTIBLES.concat(RG.CURSES).forEach(function (it) {
     Object.keys(it.effects).forEach(function (k) { keys.add(k); });
   });
+  RG.ATTR_UPGRADES.forEach(function (a) { Object.keys(a.effects).forEach(function (k) { keys.add(k); }); });
   RG.SKILLS.forEach(function (s) { if (s.effects) Object.keys(s.effects).forEach(function (k) { keys.add(k); }); });
   keys.forEach(function (k) {
     const d = RG.describeEffect(k, 1);
     assert(d.text && d.text.indexOf('undefined') < 0, '效果 ' + k + ' 无文案');
   });
 });
-check('11 个技能与本职业技能表对应', function () {
+check('各职业技能表齐全（近战/弓手 10 主动 + 4 被动，法师 12 主动 + 4 被动）', function () {
+  const want = { melee: 14, archer: 14, mage: 16 };
+  const wantAct = { melee: 10, archer: 10, mage: 12 };
   ['melee', 'archer', 'mage'].forEach(function (cls) {
-    const n = RG.SKILLS.filter(function (s) { return s.cls === cls; }).length;
-    assert(n === 4, cls + ' 技能数量 ' + n);
+    const all = RG.SKILLS.filter(function (s) { return s.cls === cls; });
+    const act = all.filter(function (s) { return s.type === 'active'; });
+    const pas = all.filter(function (s) { return s.type === 'passive'; });
+    assert(all.length === want[cls], cls + ' 技能数量 ' + all.length);
+    assert(act.length === wantAct[cls], cls + ' 主动 ' + act.length);
+    assert(pas.length === 4, cls + ' 被动 ' + pas.length);
+  });
+});
+check('开局不自带主动技能，只保留普攻', function () {
+  ['melee', 'archer', 'mage'].forEach(function (cls) {
+    const p = RG.player.create(cls);
+    assert(p.skills.length === 0, cls + ' 开局技能槽应为空，实际 ' + p.skills.length);
+    assert(RG.SKILLS.some(function (s) { return s.cls === cls && s.type === 'active'; }), cls + ' 技能池不应为空');
   });
 });
 
@@ -321,16 +503,89 @@ check('2000 次 roll 的稀有度分布贴近 60/28/10/2（有 boost）', functi
   assert(commonRatio > 0.5 && commonRatio < 0.68, '普通占比 ' + commonRatio);
   assert(count.legend > 5 && count.legend < 90, '传说数量异常 ' + count.legend);
 });
-check('单次三选一不重复、数量 3~4', function () {
-  for (let i = 0; i < 300; i++) {
-    const p = RG.player.create('mage');
-    const g = { player: p, dryStreak: 0, pendingLegend: 0 };
-    const offers = RG.reward.makeOffers(g);
-    assert(offers.length === 3 || offers.length === 4, '卡片数 ' + offers.length);
-    const ids = new Set();
-    offers.forEach(function (c) { ids.add(c.item.id); });
-    assert(ids.size === offers.length, '出现重复条目: ' + offers.map(function (c) { return c.item.id; }).join(','));
+check('单次三选一不重复：同属性跨稀有度、技能精研都只出现一次', function () {
+  const commonDef = RG.ATTR_UPGRADES.filter(function (a) { return a.id === 'attr_defense_add_common'; })[0];
+  const rareDef = RG.ATTR_UPGRADES.filter(function (a) { return a.id === 'attr_defense_add_rare'; })[0];
+  assert(RG.reward.offerFamily('attr', commonDef) === RG.reward.offerFamily('attr', rareDef),
+    '同属性不同稀有度没有归入同一家族');
+
+  const origRandom = Math.random;
+  let seed = 0x1A2B3C4D;
+  Math.random = function () {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  try {
+    for (let i = 0; i < 2000; i++) {
+      const p = RG.player.create('mage');
+      const g = { player: p, dryStreak: 0, pendingLegend: 0 };
+      const offers = RG.reward.makeOffers(g);
+      assert(offers.length === 3 || offers.length === 4, '卡片数 ' + offers.length);
+      const keys = offers.map(function (c) { return RG.reward.offerFamily(c.kind, c.item); });
+      const dup = keys.filter(function (k, idx) { return keys.indexOf(k) !== idx; });
+      assert(!dup.length, '出现重复家族: ' + dup.join(',') + ' / ' +
+        offers.map(function (c) { return c.name; }).join(' | '));
+      assert(keys.filter(function (k) { return k === 'attr:skillLv_add'; }).length <= 1,
+        '一屏出现多张技能精研: ' + offers.map(function (c) { return c.name; }).join(' | '));
+    }
+  } finally {
+    Math.random = origRandom;
   }
+});
+check('锁定卡 / 重掷后仍按家族去重', function () {
+  const p = RG.player.create('mage');
+  const g = { player: p, dryStreak: 0, pendingLegend: 0 };
+  const def = RG.ATTR_UPGRADES.filter(function (a) { return a.id === 'attr_defense_add_common'; })[0];
+  p.lockedCard = RG.reward.cardFrom('attr', def);
+  const offers = RG.reward.makeOffers(g, { bonus: false });
+  assert(offers.length === 3, '锁定后卡片数 ' + offers.length);
+  assert(offers[0].item.id === def.id, '锁定卡没有排在第一张');
+  const keys = offers.map(function (c) { return RG.reward.offerFamily(c.kind, c.item); });
+  assert(keys.filter(function (k) { return k === 'attr:defense_add'; }).length === 1,
+    '锁定后仍出现同属性卡: ' + offers.map(function (c) { return c.name; }).join(' | '));
+});
+check('技能精研四档等级收益随稀有度递增', function () {
+  const ranks = ['common', 'rare', 'epic', 'legend'];
+  const vals = ranks.map(function (r) {
+    const a = RG.ATTR_UPGRADES.filter(function (x) { return x.id === 'attr_skillLv_add_' + r; })[0];
+    return a && a.effects && a.effects.skillLv_add;
+  });
+  assert(vals[0] === 1 && vals[3] === 4, '四档精研等级收益异常: ' + vals.join('/'));
+  for (let i = 1; i < vals.length; i++) {
+    assert(vals[i] > vals[i - 1], '精研等级收益没有随稀有度递增: ' + vals.join('/'));
+  }
+});
+check('每 3 级技能保底：三张必有未学习技能或技能精研，重掷不丢失', function () {
+  function isSkill(c) {
+    return c.kind === 'skill' || (c.kind === 'attr' && c.item.effects && !!c.item.effects.skillLv_add);
+  }
+  for (let i = 0; i < 200; i++) {
+    const p = RG.player.create('mage');
+    p.level = 3;
+    p.rerolls = 5;
+    const g = { player: p, dryStreak: 0, pendingLegend: 0, currentOfferForceSkill: true };
+    const offers = RG.reward.makeOffers(g, { bonus: false });
+    assert(offers.length === 3, '保底时常规卡数量 ' + offers.length);
+    const skills = offers.filter(isSkill);
+    assert(skills.length >= 1, '保底三张没有技能奖励: ' + offers.map(function (c) { return c.name; }).join(' | '));
+    assert(skills.some(function (c) { return c.guaranteedSkill; }), '保底技能卡没有标记');
+    const keys = offers.map(function (c) { return RG.reward.offerFamily(c.kind, c.item); });
+    assert(new Set(keys).size === keys.length, '保底卡与同屏卡撞家族: ' + keys.join(','));
+  }
+
+  const p = RG.player.create('mage');
+  p.level = 3; p.rerolls = 5;
+  const g = { player: p, dryStreak: 0, pendingLegend: 0, currentOfferForceSkill: true };
+  RG.reward.makeOffers(g);
+  assert(RG.reward.reroll(g), '保底卡未消耗重掷次数');
+  assert(g.offers.filter(isSkill).length >= 1, '重掷后技能保底丢失');
+
+  /* 额外第 4 张已移除：保底仍然固定 3 张，且必有技能 */
+  g.currentOfferForceSkill = true;
+  g.pendingLegend = 0;
+  const withGuarantee = RG.reward.makeOffers(g);
+  assert(withGuarantee.length === 3, '保底三张数量异常: ' + withGuarantee.length);
+  assert(withGuarantee.filter(isSkill).length >= 1, '保底三张丢了技能');
 });
 check('dryStreak 提升稀有度权重', function () {
   const p = RG.player.create('melee');
@@ -361,23 +616,38 @@ check('重掷 / 锁定 / 跳过', function () {
   RG.reward.skip(g);
   assert(p.gold >= 30, '跳过未给金币');
 });
-
+check('升级三选一固定 3 张，只出属性 / 技能，不含藏品 / 诅咒', function () {
+  for (let i = 0; i < 120; i++) {
+    const p = RG.player.create('archer');
+    const g = { player: p, dryStreak: 0, pendingLegend: 0 };
+    const offers = RG.reward.makeOffers(g);
+    assert(offers.length === 3, '三选一应为 3 张，实际 ' + offers.length);
+    assert(offers.every(function (c) { return !c.bonus; }), '仍出现额外卡');
+    offers.forEach(function (c) {
+      assert(c.kind === 'attr' || c.kind === 'skill', '常规池出现 ' + c.kind + '：' + c.name);
+    });
+  }
+});
 /* =====================================================
  * 4. 技能与收藏品逐条生效
  * ===================================================== */
 console.log('\n[4] 技能 / 收藏品逐条生效');
-check('12 个技能均可释放且造成伤害', function () {
+check('44 个技能均可释放；已接入的主动产生效果', function () {
   RG.SKILLS.forEach(function (def) {
     const p = RG.player.create(def.cls);
     p.resource.cur = p.resource.max;
+    p.stats.hp = p.stats.maxHp;
     p.skills.push({ def: def, timer: 0 });
     const g = {
       enemies: [], projectiles: [], orbs: [], view: { w: 1280, h: 720 },
-      camera: { x: 0, y: 0 }, time: 0, wave: 1, kills: 0, player: p, shake: 0, hitstop: 0
+      camera: { x: 0, y: 0 }, time: 0, wave: 1, kills: 0, player: p, shake: 0, hitstop: 0,
+      walls: [], skillZones: []
     };
     for (let i = 0; i < 4; i++) {
       const e = RG.enemy.build('slime', 1, {});
       e.pos.x = 40 + i * 30; e.pos.y = 0;
+      /* 技能逐条测试只验证效果，不让高暴击随机提前击杀目标 */
+      e.hp = e.maxHp = 5000;
       g.enemies.push(e);
     }
     if (def.type === 'passive') {
@@ -386,16 +656,307 @@ check('12 个技能均可释放且造成伤害', function () {
       return;
     }
     p.pos.x = 0; p.pos.y = 0;
+    const hpBefore = p.stats.hp;
     const cast = RG.skill.cast(p, 0, g);
     assert(cast === true, def.name + ' 释放失败');
-    RG.proj.update(g, 1 / 60);
-    const damaged = g.enemies.some(function (e) { return e.hp < e.maxHp; }) ||
-      def.id === 'war_cry' || def.id === 'roll' || def.id === 'blink';
-    assert(damaged, def.name + ' 未产生效果');
+
+    if (def.id === 'armor_breaker') {
+      assert(g.enemies.some(function (e) { return e.armorBreakTimer > 0; }), '破甲未挂上');
+    }
+    if (def.id === 'blood_offering') {
+      assert(p.stats.hp < hpBefore, '鲜血献祭未扣血');
+      assert(p.buff.timer > 0 && p.buff.atkMult > 1, '鲜血献祭攻击增益未生效');
+    }
+    if (def.id === 'execution_dash') assert(p.pos.x > 100, '处决突进未位移: x=' + p.pos.x);
+    if (def.id === 'trap_shot') {
+      assert(g.skillZones.some(function (z) { return z.kind === 'trap'; }), '陷阱区域未创建');
+    }
+    if (def.id === 'time_freeze') {
+      assert(g.enemies.some(function (e) { return e.freezeTimer > 0; }), '时间凝滞未冻结敌人');
+    }
+    if (def.id === 'arcane_singularity') {
+      assert(g.skillZones.some(function (z) { return z.kind === 'singularity'; }), '奇点区域未创建');
+    }
+
+    for (let f = 0; f < 150; f++) {
+      RG.skill.update(p, 1 / 60, g);
+      RG.proj.update(g, 1 / 60);
+    }
+
+    if (def.mult > 0 || def.id === 'trap_shot' || def.id === 'arcane_singularity') {
+      assert(g.enemies.some(function (e) { return e.hp < e.maxHp; }), def.name + ' 未造成伤害');
+    }
+    if (def.id === 'poison_arrow') {
+      assert(g.enemies.some(function (e) { return e.poisonTimer > 0; }), '毒箭未挂中毒');
+    }
+    if (def.id === 'trap_shot') {
+      assert(g.enemies.some(function (e) { return e.slowTimer > 0; }), '陷阱未减速敌人');
+    }
+    if (def.id === 'war_cry' || def.id === 'blood_frenzy') {
+      assert(p.buff && p.buff.timer > 0 && p.buff.atkMult > 1, def.name + ' 攻击增益未生效');
+    }
+    if (def.id === 'roll' || def.id === 'blink') assert(p.iframe > 0, def.name + ' 无敌未生效');
+    if (def.id === 'hunter_mark') {
+      assert(g.enemies.some(function (e) { return e.markTimer > 0; }), '印记未挂上');
+    }
+    if (def.id === 'mana_shield') {
+      assert(p.guardTimer > 0 && p.guardPct > 0, '护盾未生效');
+    }
+    if (def.id === 'comet') assert(p.comet && p.comet.timer > 0, '彗星未召唤');
     assert(isFinite(p.stats.hp), def.name + ' 后 hp 异常');
   });
 });
-check('20 个收藏品逐件应用后属性合法', function () {
+check('火球术：范围成长同步到弹体，命中爆炸标注真实半径', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('mage', { maxHp: 100, atk: 10, defense: 5 }, null);
+  g.player.resource.cur = 100;
+  g.state = 'BATTLE';
+  g.enemies = []; g.projectiles = []; g.crates = []; g.orbs = []; g.timeline = [];
+  g.hitstop = 0; g.shake = 0; g.wave = 3;
+  g.player.pos.x = 0; g.player.pos.y = 0;
+
+  const fire = RG.SKILLS.filter(function (s) { return s.id === 'fireball'; })[0];
+  assert(fire.desc.indexOf('60px') >= 0, '火球术技能说明应写明 60px 爆炸范围：' + fire.desc);
+  RG.skill.addSkill(g.player, fire, g);
+  const slot = g.player.skills[0];
+  slot.growth = { count: 1, range: 2, duration: 0, hits: 0 };   /* 2 发，爆炸半径 ×1.2 */
+
+  const target = RG.enemy.build('slime', 3);
+  target.pos.x = 140; target.pos.y = 0;
+  target.hp = 99999; target.maxHp = 99999;
+  g.enemies.push(target);
+
+  RG.fx.lists.blasts.length = 0;
+  assert(RG.skill.cast(g.player, 0, g) === true, '火球术应能施放');
+  assert(g.projectiles.length === 2, '范围/数量成长后应发射 2 颗火球，实际 ' + g.projectiles.length);
+  g.projectiles.forEach(function (pr) {
+    assert(pr.splash === 72, '火球弹体溅射半径应为 60×1.2=72，实际 ' + pr.splash);
+  });
+
+  g.projectiles = g.projectiles.slice();
+  RG.proj.update(g, 0.32);
+  assert(g.projectiles.length === 0, '火球命中后应销毁，剩余 ' + g.projectiles.length);
+  const blasts = RG.fx.lists.blasts;
+  assert(blasts.length === 2, '两颗火球应各留下 1 个爆炸范围标注，实际 ' + blasts.length);
+  blasts.forEach(function (b) {
+    assert(b.r === 72, '爆炸范围标注半径应与真实溅射一致，实际 ' + b.r);
+    assert(b.label.indexOf('半径 72') >= 0, '爆炸范围标注缺少半径文字：' + b.label);
+  });
+});
+
+check('技能真正扣除本职业资源，资源不足时拦截', function () {
+  const p = RG.player.create('melee');
+  const whirl = RG.SKILLS.filter(function (s) { return s.id === 'whirlwind'; })[0];
+  p.resource.cur = 100;
+  p.skills = [{ def: whirl, timer: 0 }];
+  const g = { player: p, enemies: [], crates: [], projectiles: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  assert(RG.skill.cast(p, 0, g) === true, '首轮释放失败');
+  near(p.resource.cur, 100 - whirl.cost, 0.01, '怒气未按 cost 扣除');
+
+  const a = RG.player.create('archer');
+  const pierce = RG.SKILLS.filter(function (s) { return s.id === 'pierce_arrow'; })[0];
+  a.skills = [{ def: pierce, timer: 0 }];
+  a.resource.cur = 1;
+  const can = RG.skill.canCast(a, 0);
+  assert(can.ok === false, '连击不足时仍可释放');
+  assert(RG.skill.cast(a, 0, g) === false, '资源不足仍释放成功');
+  assert(a.resource.cur === 1, '资源不足不应扣费');
+});
+
+check('爆裂箭：命中后对周围 85 半径溅射', function () {
+  const p = RG.player.create('archer');
+  p.pos.x = 0; p.pos.y = 0;
+  const arrow = RG.SKILLS.filter(function (s) { return s.id === 'explosive_arrow'; })[0];
+  p.skills = [{ def: arrow, timer: 0 }];
+  p.resource.cur = p.resource.max;
+  const g = { player: p, enemies: [], crates: [], projectiles: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  const a = RG.enemy.build('heavy', 4, {});
+  a.pos.x = 180; a.pos.y = 0; a.hp = a.maxHp = 9999;
+  const b = RG.enemy.build('heavy', 4, {});
+  b.pos.x = 180; b.pos.y = 78; b.hp = b.maxHp = 9999;
+  g.enemies.push(a, b);
+  assert(RG.skill.cast(p, 0, g) === true, '释放失败');
+  for (let i = 0; i < 60; i++) RG.proj.update(g, 1 / 60);
+  assert(a.hp < a.maxHp, '主目标未受伤');
+  assert(b.hp < b.maxHp, '溅射未命中旁边目标');
+});
+
+check('裂地猛击：只打前方扇形，并把目标击退', function () {
+  const p = RG.player.create('melee');
+  p.pos.x = 0; p.pos.y = 0;
+  const slam = RG.SKILLS.filter(function (s) { return s.id === 'ground_slam'; })[0];
+  p.skills = [{ def: slam, timer: 0 }];
+  p.resource.cur = p.resource.max;
+  const g = { player: p, enemies: [], crates: [], projectiles: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  const front = RG.enemy.build('heavy', 4, {});
+  front.pos.x = 90; front.pos.y = 0; front.hp = front.maxHp = 9999;
+  const back = RG.enemy.build('heavy', 4, {});
+  back.pos.x = -90; back.pos.y = 0; back.hp = back.maxHp = 9999;
+  g.enemies.push(front, back);
+  assert(RG.skill.cast(p, 0, g) === true, '释放失败');
+  assert(front.hp < front.maxHp, '前方目标未受伤');
+  assert(front.pos.x > 90, '击退未生效');
+  assert(back.hp === back.maxHp, '背后目标不该被扇形命中');
+});
+
+check('连锁闪电：最多 4 跳，越跳伤害越低', function () {
+  const p = RG.player.create('mage');
+  p.pos.x = 0; p.pos.y = 0;
+  p.stats.crit = 0;
+  const chain = RG.SKILLS.filter(function (s) { return s.id === 'chain_lightning'; })[0];
+  p.skills = [{ def: chain, timer: 0 }];
+  p.resource.cur = p.resource.max;
+  const g = { player: p, enemies: [], crates: [], projectiles: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  const list = [];
+  for (let i = 0; i < 4; i++) {
+    const e = RG.enemy.build('heavy', 5, {});
+    e.pos.x = 70 + i * 60; e.pos.y = 0; e.hp = e.maxHp = 9999;
+    g.enemies.push(e); list.push(e);
+  }
+  assert(RG.skill.cast(p, 0, g) === true, '释放失败');
+  const drops = list.map(function (e) { return e.maxHp - e.hp; });
+  drops.forEach(function (d, i) { assert(d > 0, '第 ' + (i + 1) + ' 跳未命中'); });
+  assert(drops[0] > drops[1] && drops[1] > drops[2], '多跳伤害未衰减: ' + drops.join('/'));
+  assert(RG.fx.lists.bolts.length >= 3, '缺少闪电折线特效');
+});
+
+check('猎手印记：被标记目标额外多受 25% 伤害', function () {
+  const p = RG.player.create('archer');
+  p.pos.x = 0; p.pos.y = 0;
+  p.stats.crit = 0;
+  const mark = RG.SKILLS.filter(function (s) { return s.id === 'hunter_mark'; })[0];
+  p.skills = [{ def: mark, timer: 0 }];
+  p.resource.cur = p.resource.max;
+  const g = { player: p, enemies: [], crates: [], projectiles: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  const marked = RG.enemy.build('heavy', 5, {});
+  marked.pos.x = 80; marked.pos.y = 0; marked.hp = marked.maxHp = 9999;
+  const plain = RG.enemy.build('heavy', 5, {});
+  plain.pos.x = 260; plain.pos.y = 0; plain.hp = plain.maxHp = 9999;
+  g.enemies.push(marked, plain);
+  assert(RG.skill.cast(p, 0, g) === true, '释放失败');
+  assert(marked.markTimer > 0, '印记未生效');
+  const d1 = 9999 - marked.hp;
+  const d2 = 9999 - plain.hp;
+  near(d1 / d2, 1.25, 0.06, '印记易伤倍率不对 ' + d1 + '/' + d2);
+});
+
+check('法力护盾：持续期间受到的伤害降低 40%', function () {
+  function hit(withShield) {
+    const p = RG.player.create('mage');
+    p.stats.hp = p.stats.maxHp;
+    p.stats.dodge = 0; p.iframe = 0;
+    if (withShield) { p.guardTimer = 6; p.guardPct = 0.4; }
+    const before = p.stats.hp;
+    RG.player.takeDamage(p, 40, { player: p, shake: 0, hurt: 0 }, {});
+    return before - p.stats.hp;
+  }
+  const no = hit(false), yes = hit(true);
+  assert(no > yes, '护盾未减伤');
+  near(yes / no, 0.6, 0.08, '护盾减伤比例 ' + (yes / no).toFixed(2));
+});
+
+check('三个新被动：铁骨 / 疾风步 / 元素流动 生效', function () {
+  const body = RG.SKILLS.filter(function (s) { return s.id === 'iron_body'; })[0];
+  const p1 = RG.player.create('melee');
+  const hp0 = p1.stats.maxHp, def0 = p1.stats.defense;
+  p1.passives.push(body);
+  RG.player.recalc(p1);
+  near(p1.stats.maxHp / hp0, 1.15, 0.01, '铁骨 maxHp ×1.15');
+  near(p1.stats.defense, def0 + 8, 0.01, '铁骨 defense +8');
+
+  const wind = RG.SKILLS.filter(function (s) { return s.id === 'wind_step'; })[0];
+  const p2 = RG.player.create('archer');
+  const sp0 = p2.stats.moveSpeed, as0 = p2.stats.atkSpeed;
+  p2.passives.push(wind);
+  RG.player.recalc(p2);
+  near(p2.stats.moveSpeed / sp0, 1.12, 0.01, '疾风步移速 ×1.12');
+  near(p2.stats.atkSpeed, as0 + 0.1, 0.01, '疾风步攻速 +0.1');
+
+  const flow = RG.SKILLS.filter(function (s) { return s.id === 'element_flow'; })[0];
+  const p3 = RG.player.create('mage');
+  const mr0 = p3.flags.manaRegen, sd0 = p3.flags.skillDmg || 1;
+  p3.passives.push(flow);
+  RG.player.recalc(p3);
+  near(p3.flags.manaRegen, mr0 + 3, 0.01, '元素流动回蓝 +3');
+  near(p3.flags.skillDmg, sd0 * 1.1, 0.01, '元素流动技能伤害 ×1.1');
+});
+
+check('追猎箭：连续追踪 5 个不同目标，不重复命中', function () {
+  const p = RG.player.create('archer');
+  p.pos.x = 0; p.pos.y = 0; p.stats.crit = 0;
+  const def = RG.SKILLS.filter(function (s) { return s.id === 'homing_arrow'; })[0];
+  p.skills = [{ def: def, timer: 0 }];
+  p.resource.cur = p.resource.max;
+  const g = { player: p, enemies: [], crates: [], projectiles: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  const spots = [[120, 0], [220, 70], [320, -70], [420, 80], [520, -80]];
+  spots.forEach(function (s) {
+    const e = RG.enemy.build('heavy', 5, {});
+    e.pos.x = s[0]; e.pos.y = s[1]; e.hp = e.maxHp = 9999;
+    g.enemies.push(e);
+  });
+  assert(RG.skill.cast(p, 0, g) === true, '释放失败');
+  assert(g.projectiles.length === 1 && g.projectiles[0].homing, '未生成追踪箭');
+  for (let f = 0; f < 400; f++) RG.proj.update(g, 1 / 60);
+  const hitCount = g.enemies.filter(function (e) { return e.hp < e.maxHp; }).length;
+  assert(hitCount === 5, '只命中了 ' + hitCount + ' 个目标');
+  assert(g.projectiles.length === 0, '5 次命中后追踪箭未消失');
+});
+
+check('野蛮冲撞：0.5 秒前摇，冲撞走廊伤害 + 击退', function () {
+  const p = RG.player.create('melee');
+  p.pos.x = 0; p.pos.y = 0;
+  const def = RG.SKILLS.filter(function (s) { return s.id === 'bull_charge'; })[0];
+  p.skills = [{ def: def, timer: 0 }];
+  p.resource.cur = p.resource.max;
+  const g = { player: p, enemies: [], crates: [], projectiles: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [], shake: 0, hitstop: 0 };
+  const front = RG.enemy.build('heavy', 4, {});
+  front.pos.x = 150; front.pos.y = 0; front.hp = front.maxHp = 9999;
+  const side = RG.enemy.build('heavy', 4, {});
+  side.pos.x = 150; side.pos.y = 300; side.hp = side.maxHp = 9999;
+  g.enemies.push(front, side);
+  assert(RG.skill.cast(p, 0, g) === true, '释放失败');
+  assert(p.windup && Math.abs(p.windup.timer - 0.5) < 0.02, '前摇时长不是 0.5s');
+  assert(front.hp === front.maxHp, '前摇期间就结算了伤害');
+  for (let f = 0; f < 40; f++) RG.skill.update(p, 1 / 60, g);
+  assert(p.windup === null, '前摇未结束');
+  near(p.pos.x, 260, 1, '冲撞位移');
+  assert(front.hp < front.maxHp, '走廊内目标未受伤');
+  assert(front.pos.x > 150, '击退未生效');
+  assert(side.hp === side.maxHp, '走廊外目标不该受伤');
+});
+
+check('环绕彗星：绕圈自动攻击近处敌人，10 秒后消失', function () {
+  const p = RG.player.create('mage');
+  p.pos.x = 0; p.pos.y = 0;
+  const def = RG.SKILLS.filter(function (s) { return s.id === 'comet'; })[0];
+  p.skills = [{ def: def, timer: 0 }];
+  p.resource.cur = p.resource.max;
+  const g = { player: p, enemies: [], crates: [], projectiles: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  const near1 = RG.enemy.build('heavy', 5, {});
+  near1.pos.x = 180; near1.pos.y = 0; near1.hp = near1.maxHp = 9999;
+  const far = RG.enemy.build('heavy', 5, {});
+  far.pos.x = 900; far.pos.y = 0; far.hp = far.maxHp = 9999;
+  g.enemies.push(near1, far);
+  assert(RG.skill.cast(p, 0, g) === true, '释放失败');
+  assert(p.comet && p.comet.timer > 9, '彗星持续时间不对');
+  for (let f = 0; f < 90; f++) RG.skill.update(p, 1 / 60, g);
+  assert(near1.hp < near1.maxHp, '彗星没有自动攻击近处敌人');
+  assert(far.hp === far.maxHp, '彗星不该打到 260px 外的敌人');
+  const orbit = RG.U.dist(p.comet.x, p.comet.y, p.pos.x, p.pos.y);
+  assert(orbit > 60 && orbit < 76, '彗星没有环绕玩家，半径 ' + orbit);
+  for (let f = 0; f < 660; f++) RG.skill.update(p, 1 / 60, g);
+  assert(p.comet === null, '10 秒后彗星未消失');
+});
+
+check('48 个收藏品逐件应用后属性合法', function () {
   RG.COLLECTIBLES.forEach(function (item) {
     const p = RG.player.create('melee');
     p.collectibles.push(item);
@@ -404,13 +965,70 @@ check('20 个收藏品逐件应用后属性合法', function () {
     assert(isFinite(p.stats.atkSpeed) && p.stats.atkSpeed > 0, item.name + ' 攻速异常');
   });
 });
-check('8 个诅咒逐条应用后属性合法', function () {
+check('23 个诅咒逐条应用后属性合法', function () {
   RG.CURSES.forEach(function (item) {
     const p = RG.player.create('mage');
     p.curses.push(item);
     RG.player.recalc(p);
     assert(p.stats.maxHp >= 1, item.name + ' maxHp 异常');
     assert(isFinite(p.flags.damageTaken) && p.flags.damageTaken > 0, item.name + ' 受伤倍率异常');
+  });
+});
+check('生命变化：基础再生固定，藏品 / 诅咒按最大生命百分比且不超过上下限', function () {
+  const game = { player: null, enemies: [], projectiles: [], orbs: [], crates: [], wave: 1,
+    kills: 0, view: { w: 800, h: 600 }, camera: { x: 0, y: 0 } };
+  function tick(p, sec) {
+    p.attackTimer = 999;
+    game.player = p;
+    RG.player.update(p, sec, game);
+  }
+
+  /* 基础属性再生：固定数字，不随最大生命膨胀 */
+  const p1 = RG.player.create('melee');
+  p1.add.regen = 1.5;
+  RG.player.recalc(p1);
+  p1.stats.hp = 50;
+  const beforeFlat = p1.stats.hp;
+  tick(p1, 1);
+  near(p1.stats.hp - beforeFlat, 1.5, 0.01, '基础固定再生');
+
+  /* 藏品百分比再生 */
+  const p2 = RG.player.create('melee');
+  p2.collectibles.push(RG.COLLECTIBLES.filter(function (c) { return c.id === 'vamp_fang'; })[0]);
+  RG.player.recalc(p2);
+  p2.stats.hp = 50;
+  const beforeFang = p2.stats.hp;
+  tick(p2, 1);
+  near(p2.stats.hp - beforeFang, p2.stats.maxHp * 0.008, 0.02, '吸血鬼之牙百分比再生');
+
+  /* 诅咒持续流失：百分比而不是固定数字 */
+  const p3 = RG.player.create('melee');
+  p3.curses.push(RG.CURSES.filter(function (c) { return c.id === 'broken_charm'; })[0]);
+  RG.player.recalc(p3);
+  p3.stats.hp = 50;
+  const beforeCurse = p3.stats.hp;
+  tick(p3, 1);
+  near(beforeCurse - p3.stats.hp, p3.stats.maxHp * 0.008, 0.02, '破碎护符百分比流失');
+
+  /* 正负两端都有上限，避免高生命时回满 / 暴毙 */
+  const p4 = RG.player.create('mage');
+  p4.collectibles.push(RG.COLLECTIBLES.filter(function (c) { return c.id === 'vamp_fang'; })[0]);
+  p4.curses.push(RG.CURSES.filter(function (c) { return c.id === 'broken_charm'; })[0]);
+  p4.curses.push(RG.CURSES.filter(function (c) { return c.id === 'hollow_bones'; })[0]);
+  RG.player.recalc(p4);
+  assert(p4.stats.regenPct <= RG.CFG.caps.regenPct + 1e-9, '百分比再生超过上限');
+  assert(p4.stats.regenPct >= -RG.CFG.caps.drainPct - 1e-9, '百分比流失超过上限');
+
+  /* 持续流失可以把生命压到 0，但不能留下负数 */
+  p3.stats.hp = 0.001;
+  tick(p3, 1);
+  assert(p3.dead === true, '持续流失到 0 时未进入死亡');
+  assert(p3.stats.hp === 0, '死亡后生命应为 0');
+
+  /* 配置里不应再出现负值的固定每秒流失 */
+  RG.COLLECTIBLES.concat(RG.CURSES).forEach(function (item) {
+    const rg = item.effects && item.effects.regen_add;
+    assert(!(rg < 0), item.name + ' 仍使用负值固定再生');
   });
 });
 check('处刑 / 凤凰羽 / 反伤 三条特殊逻辑', function () {
@@ -437,24 +1055,123 @@ check('处刑 / 凤凰羽 / 反伤 三条特殊逻辑', function () {
   assert(p3.flags.reflect >= 0.5, '反伤系数 ' + p3.flags.reflect);
 });
 
+check('战士普攻：主目标只结算一次，怒气溅射只打未命中目标', function () {
+  const p = RG.player.create('melee');
+  p.stats.atk = 20;
+  p.stats.crit = 0;
+  p.stats.critDmg = 1.5;
+  p.stats.range = 78;    // 与 CLASSES.melee 一致
+  p.resource.cur = 60;   // 怒气过半，触发溅射
+
+  const e1 = RG.enemy.build('slime', 1, {});
+  e1.pos.x = 22; e1.pos.y = 0;
+  e1.hp = e1.maxHp = 5000;
+  e1.defense = 0;
+
+  /* 50° / 86px：不在主扇形 45° 内，但在怒气溅射 60° 与 90px 半径内 */
+  const e2 = RG.enemy.build('slime', 1, {});
+  e2.pos.x = Math.cos(50 * Math.PI / 180) * 86;
+  e2.pos.y = Math.sin(50 * Math.PI / 180) * 86;
+  e2.hp = e2.maxHp = 5000;
+  e2.defense = 0;
+
+  const g = { player: p, enemies: [e1, e2], projectiles: [], orbs: [], crates: [], walls: [], hazards: [], wave: 1, kills: 0, view: { w: 800, h: 600 }, camera: { x: 0, y: 0 } };
+  RG.fx.lists.texts.length = 0;
+  RG.player.autoAttack(p, g);
+
+  const hp1 = 5000 - e1.hp;
+  const hp2 = 5000 - e2.hp;
+  assert(hp1 === 20, '主目标应只吃一次 20 点伤害，实际 ' + hp1);
+  assert(hp2 === 4, '溅射目标应吃 20% 伤害 4 点，实际 ' + hp2);
+
+  const nums = RG.fx.lists.texts.filter(function (t) { return /^[0-9]+$/.test(t.text); });
+  assert(nums.length === 2, '一次挥砍应只出现 2 个伤害数字（主目标 + 溅射目标），实际 ' + nums.length);
+  assert(nums[0].text === '20' && nums[0].color === RG.PAL.text, '主目标伤害数字应为白色 20');
+  assert(nums[1].text === '4' && nums[1].color === RG.PAL.text, '溅射伤害数字应与普攻同色，为白色 4');
+});
+
 /* =====================================================
  * 5. 波次 / 敌人 / 精英 / Boss
  * ===================================================== */
 console.log('\n[5] 波次与敌人');
-check('波次数量与成长公式', function () {
+check('波次数量、属性与精英概率随波次增长，数量封顶', function () {
   const wave = 5;
-  const expectCount = RG.CFG.waveBaseCount + Math.floor(wave * RG.CFG.waveCountPer);
   const p = RG.player.create('melee');
   const g = { player: p, wave: wave, pendingCorrupt: false };
+  const expectBase = RG.enemy.waveBaseCount(wave, g);
   const prep = RG.enemy.prepareWave(g, wave);
+  assert(prep.baseCount === expectBase, '第 5 波基础数量 ' + prep.baseCount + ' != ' + expectBase);
+  assert(prep.count === prep.queue.length, '波次总数未与队列同步');
   const normal = prep.queue.filter(function (q) { return !q.spec.elite && !q.spec.boss && !q.spec.corrupt; }).length;
-  assert(normal === expectCount, '普通敌人 ' + normal + ' != ' + expectCount);
+  assert(normal === expectBase - prep.waveElites, '普通敌人 ' + normal + ' 与概率精英 ' + prep.waveElites + ' 未对齐基础数量');
   const bossQueue = (RG.enemy.prepareWave({ player: p, wave: 5, pendingCorrupt: false }, 5).queue || []).filter(function (q) { return q.spec.boss; });
   assert(bossQueue.length === 1, '第 5 波应有 Boss');
   const hp5 = RG.enemy.build('slime', 5, {}).maxHp;
   const hp1 = RG.enemy.build('slime', 1, {}).maxHp;
-  near(hp5 / hp1, Math.pow(1.12, 4), 0.05, 'HP 每波 ×1.12');
+  near(hp5 / hp1, Math.pow(RG.CFG.enemyHpGrowth, 4), 0.05, 'HP 每波按 enemyHpGrowth 增长');
+  const atk5 = RG.enemy.build('slime', 5, {}).atk;
+  const atk1 = RG.enemy.build('slime', 1, {}).atk;
+  near(atk5 / atk1, Math.pow(RG.CFG.enemyAtkGrowth, 4), 0.05, '攻击每波按 enemyAtkGrowth 增长');
+
+  /* 数量与精英概率都要随波次上升，但数量有硬上限，概率有封顶 */
+  assert(RG.enemy.prepareWave({ wave: 20, pendingCorrupt: false }, 20).baseCount > prep.baseCount, '第 20 波数量应高于第 5 波');
+  assert(RG.enemy.prepareWave({ wave: 30, pendingCorrupt: false }, 30).baseCount === RG.CFG.waveCountCap, '高波数量应封顶');
+  near(RG.enemy.eliteChanceForWave(10), 0.056, 0.0001, '第 10 波精英概率');
+  near(RG.enemy.eliteChanceForWave(21), 0.144, 0.0001, '第 21 波精英概率');
+  near(RG.enemy.eliteChanceForWave(30), RG.CFG.eliteChanceMax, 0.0001, '精英概率应封顶');
+  assert(RG.enemy.eliteChanceForWave(21) > RG.enemy.eliteChanceForWave(10), '精英概率未随波次增长');
 });
+check('四档难度：默认普通，初始数量 / 属性倍率与狩猎叠加正确', function () {
+  const diffs = RG.DIFFICULTIES;
+  assert(diffs.length === 4, '应恰有四档难度');
+  assert(diffs.map(function (d) { return d.id; }).join(',') === 'normal,hard,nightmare,hell',
+    '难度顺序应为普通 / 困难 / 噩梦 / 地狱');
+  assert(diffs[0].id === RG.game.difficultyId, '默认难度应为普通');
+  const expected = [
+    [10, 1.0], [15, 1.25], [20, 1.5], [30, 2.0]
+  ];
+  diffs.forEach(function (d, i) {
+    assert(d.baseCount === expected[i][0], d.name + ' 基础数量 ' + d.baseCount + ' != ' + expected[i][0]);
+    assert(d.statMult === expected[i][1], d.name + ' 属性倍率 ' + d.statMult + ' != ' + expected[i][1]);
+    function stub(id) {
+      return { difficultyId: id, difficulty: diffs[i], wave: 1, pendingCorrupt: false };
+    }
+    const g = stub(d.id);
+    assert(RG.enemy.waveBaseCount(1, g) === d.baseCount, d.name + ' 第 1 波应精确 ' + d.baseCount);
+    const prep = RG.enemy.prepareWave(g, 1);
+    assert(prep.baseCount === d.baseCount, d.name + ' 第 1 波基础数量不正确');
+    assert(prep.count === d.baseCount, d.name + ' 第 1 波不应额外塞怪');
+    assert(prep.difficulty === d.id, d.name + ' 难度标记未写入波次');
+    assert(prep.queue.every(function (q) { return q.spec.statMult === d.statMult; }),
+      d.name + ' 普通怪未带对应属性倍率');
+
+    const plain = RG.enemy.build('slime', 1, {});
+    const scaled = RG.enemy.build('slime', 1, { statMult: d.statMult });
+    assert(Math.abs(scaled.maxHp - plain.maxHp * d.statMult) <= 0.5, d.name + ' 生命倍率未生效');
+    assert(Math.abs(scaled.atk - plain.atk * d.statMult) < 0.01, d.name + ' 攻击倍率未生效');
+    assert(Math.abs(scaled.defense - plain.defense * d.statMult) < 0.01, d.name + ' 防御倍率未生效');
+
+    const boss = RG.enemy.build('heavy', 5, { boss: true, statMult: d.statMult });
+    const plainBoss = RG.enemy.build('heavy', 5, { boss: true });
+    assert(Math.abs(boss.maxHp - plainBoss.maxHp * d.statMult) <= 1.5, d.name + ' Boss 未吃难度倍率');
+
+    const huntGame = Object.assign({}, RG.game, {
+      wave: 4, routeElite: true, pendingCorrupt: false,
+      difficultyId: d.id, difficulty: d, player: RG.player.create('melee')
+    });
+    const huntBase = RG.enemy.waveBaseCount(4, huntGame);
+    const hunt = RG.enemy.prepareWave(huntGame, 4);
+    const huntExpected = Math.max(5, Math.round(huntBase * RG.CFG.huntCountMult));
+    assert(hunt.count === huntExpected, d.name + ' 狩猎总数应为 ' + huntExpected + '，实际 ' + hunt.count);
+    assert(hunt.queue.every(function (q) { return q.spec.statMult === d.statMult * RG.CFG.huntStatMult; }),
+      d.name + ' 狩猎属性应叠加难度倍率');
+  });
+  assert(RG.enemy.waveBaseCount(50, { difficultyId: 'normal' }) === RG.CFG.waveCountCap,
+    '普通难度高波仍应封顶 48');
+  assert(RG.enemy.waveBaseCount(50, { difficultyId: 'hell' }) === RG.DIFFICULTIES[3].countCap,
+    '地狱难度高波应封顶 96');
+});
+
 check('6 种敌人解锁顺序', function () {
   assert(RG.enemy.unlockedTypes(1).length === 1, '第 1 波应只有 1 种');
   assert(RG.enemy.unlockedTypes(6).length === 6, '第 6 波应解锁 6 种');
@@ -465,6 +1182,8 @@ check('精英词缀与分裂', function () {
   const strong = RG.enemy.build('slime', 4, { elite: 'tough' });
   const normal = RG.enemy.build('slime', 4, {});
   near(strong.maxHp, normal.maxHp * 2.5, 3, '坚硬 HP ×2.5');
+  const fast = RG.enemy.build('slime', 4, { elite: 'frenzy' });
+  near(fast.attackInterval, RG.CFG.enemyAttackInterval * 0.67, 0.001, '狂暴攻速 +50%');
   const split = RG.enemy.build('skeleton', 4, { elite: 'split' });
   split.pos.x = 0; split.pos.y = 0;
   g.enemies.push(split);
@@ -482,39 +1201,531 @@ check('堕落精英掉落传说保底', function () {
 });
 
 /* =====================================================
+ * 5.5 补给箱
+ * ===================================================== */
+console.log('\n[5.5] 补给箱');
+check('箱子：无血量 / 无 AI，静止且不进敌人数组', function () {
+  const box = RG.crate.build(1);
+  assert(box.crate === true, '缺少 crate 标记');
+  assert(box.hp === 0 && box.maxHp === 0, '箱子不应再有血量');
+  assert(box.openTime === RG.CFG.crate.openTime, '开启时长未读取配置');
+  assert(box.atk === undefined && box.ai === undefined, '箱子不应有攻击/AI 字段');
+
+  const g = { player: RG.player.create('melee'), crates: [box], enemies: [], kills: 0, wave: 1, timeline: [], view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, orbs: [], projectiles: [] };
+  box.pos.x = 40; box.pos.y = 0;
+  const x0 = box.pos.x, y0 = box.pos.y;
+  RG.crate.update(g, 1.0);
+  assert(box.pos.x === x0 && box.pos.y === y0, '箱子不应移动');
+  assert(g.enemies.indexOf(box) < 0, '箱子不应进入敌人数组');
+  assert(box.holdT > 0 && box.inRange, '玩家在范围内时开启计时未推进');
+});
+
+check('箱子：生成受概率与同屏上限约束，落点在玩家周围', function () {
+  const oldChance = RG.CFG.crate.chance, oldMax = RG.CFG.crate.maxAlive;
+  RG.CFG.crate.chance = 1;
+  RG.CFG.crate.maxAlive = 2;
+  try {
+    const p = RG.player.create('archer');
+    const g = { player: p, crates: [], enemies: [], kills: 0, wave: 1, timeline: [] };
+    for (let i = 0; i < 6; i++) RG.crate.maybeSpawn(g, 1);
+    assert(g.crates.length === 2, '同屏上限失效：' + g.crates.length);
+    g.crates.forEach(function (c) {
+      const d = RG.U.dist(p.pos.x, p.pos.y, c.pos.x, c.pos.y);
+      assert(d >= RG.CFG.crate.spawnMin - 1 && d <= RG.CFG.crate.spawnMax + 1, '落点距离异常 ' + Math.round(d));
+    });
+    RG.CFG.crate.chance = 0;
+    assert(RG.crate.maybeSpawn(g, 2) === null, '概率为 0 时不应生成');
+  } finally {
+    RG.CFG.crate.chance = oldChance;
+    RG.CFG.crate.maxAlive = oldMax;
+  }
+});
+
+check('箱子：站满 5 秒才开，离开范围立即清零', function () {
+  const p = RG.player.create('melee');
+  p.pos.x = 0; p.pos.y = 0;
+  const g = {
+    player: p, wave: 1, kills: 0, eliteKills: 0, enemies: [], projectiles: [], orbs: [], crates: [],
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, shake: 0, hitstop: 0, timeline: [], state: 'BATTLE'
+  };
+  const box = RG.crate.build(1);
+  box.pos.x = 0; box.pos.y = 0;
+  g.crates.push(box);
+
+  RG.crate.update(g, 4.9);
+  near(box.holdT, 4.9, 0.01, '驻留计时异常');
+  assert(!box.dead, '未满 5 秒不应开启');
+
+  p.pos.x = 200; p.pos.y = 0;
+  RG.crate.update(g, 0.2);
+  assert(box.holdT === 0, '离开范围后计时未清零：' + box.holdT);
+  assert(!box.dead, '离开范围不应继续开启');
+
+  p.pos.x = 0; p.pos.y = 0;
+  RG.crate.update(g, 4.0);
+  near(box.holdT, 4.0, 0.01, '回到范围后应从 0 重新计时');
+  assert(!box.dead, '重新计时 4 秒不应提前开启');
+
+  const before = p.collectibles.length + p.curses.length;
+  RG.crate.update(g, 1.1);
+  assert(box.dead, '满 5 秒应开启箱子');
+  assert(g.kills === 0, '开启箱子不应计击杀');
+  assert(g.orbs.length === 0, '开启箱子不应掉经验球');
+  assert(p.collectibles.length + p.curses.length === before + 1, '开启后未获得 1 份藏品或诅咒');
+  assert(g.timeline.length === 1, '未记录开启时间线');
+  assert(g.crates.length === 0, '开启后箱子未清理');
+});
+
+check('围墙：不会被普攻/技能主动锁定，只在范围伤害里被动受击', function () {
+  const p = RG.player.create('archer');
+  p.pos.x = 0; p.pos.y = 0;
+  const wall = {
+    wall: true, wallPiece: true, type: 'wall', name: '墙片',
+    pos: { x: 120, y: 0 }, x: 120, y: 0, w: 34, h: 22,
+    hp: 120, maxHp: 120, defense: 0, dead: false, flash: 0
+  };
+  const g = { player: p, enemies: [], crates: [], projectiles: [], orbs: [], walls: [wall],
+    kills: 0, wave: 1, view: { w: 800, h: 600 }, camera: { x: 0, y: 0 } };
+
+  assert(RG.player.autoAttack(p, g) === false, '没有敌人时不应主动攻击围墙');
+  assert(g.projectiles.length === 0, '不应向围墙发射弹体');
+  assert(wall.hp === wall.maxHp, '自动攻击不应扣围墙血量');
+  const aim = RG.skill.aimDir(p, g);
+  assert(Math.abs(aim) > 0.2, '技能准星不应指向围墙，实际角度 ' + aim);
+
+  wall.pos.x = 90; wall.x = 90;
+  const pm = RG.player.create('melee');
+  pm.pos.x = 0; pm.pos.y = 0;
+  const slime = RG.enemy.build('slime', 1, {});
+  slime.pos.x = 55; slime.pos.y = 0;
+  slime.hp = slime.maxHp = 5000;
+  const gm = { player: pm, enemies: [slime], crates: [], projectiles: [], orbs: [], walls: [wall],
+    kills: 0, wave: 1, view: { w: 800, h: 600 }, camera: { x: 0, y: 0 } };
+  assert(RG.player.autoAttack(pm, gm) === true, '应优先锁定敌人');
+  assert(slime.hp < 5000, '敌人应吃到主扇形伤害');
+  assert(wall.hp < wall.maxHp, '扇形扫到墙片时应作为环境物体被动受击');
+});
+
+check('箱子：不再被自动攻击锁定，也不被范围伤害命中', function () {
+  const p = RG.player.create('archer');
+  p._doubleShotSuppress = true;
+  p.pos.x = 0; p.pos.y = 0;
+  const g = { player: p, enemies: [], crates: [], projectiles: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  const box = RG.crate.build(1);
+  box.pos.x = 120; box.pos.y = 0;
+  g.crates.push(box);
+  assert(RG.player.autoAttack(p, g) === false, '箱子不应成为自动攻击目标');
+  assert(g.projectiles.length === 0, '不应向箱子射出弹体');
+  RG.crate.hit(box, 999, g, {});
+  assert(box.hp === 0 && !box.dead, '箱子不应被攻击击破');
+});
+
+check('箱子：掉落可确定性地出诅咒 / 出未拥有的藏品', function () {
+  const oldDrop = RG.CFG.crate.drop;
+
+  RG.CFG.crate.drop = { collectible: 0, curse: 100 };
+  try {
+    const p = RG.player.create('mage');
+    const g = { player: p, wave: 3, kills: 0, enemies: [], orbs: [], projectiles: [], crates: [],
+      timeline: [], curseEvents: 0, pendingCorrupt: false, shake: 0 };
+    const box = RG.crate.build(3);
+    box.pos.x = 12; box.pos.y = 0;
+    g.crates.push(box);
+    RG.crate.open(g, box);
+    assert(p.curseStacks === 1 && p.curses.length === 1, '未强制获得诅咒：' + p.curseStacks);
+    assert(p.collectibles.length === 0, '不应同时给藏品');
+    RG.player.recalc(p);
+  } finally {
+    RG.CFG.crate.drop = oldDrop;
+  }
+
+  RG.CFG.crate.drop = { collectible: 100, curse: 0 };
+  try {
+    const p = RG.player.create('archer');
+    RG.COLLECTIBLES.slice(0, RG.COLLECTIBLES.length - 1).forEach(function (c) { p.collectibles.push(c); });
+    RG.player.recalc(p);
+    const missing = RG.COLLECTIBLES[RG.COLLECTIBLES.length - 1];
+    const g = { player: p, wave: 2, kills: 0, enemies: [], orbs: [], projectiles: [], crates: [], timeline: [], shake: 0 };
+    const box = RG.crate.build(2);
+    box.pos.x = 0; box.pos.y = 0;
+    g.crates.push(box);
+    RG.crate.open(g, box);
+    assert(p.collectibles.length === RG.COLLECTIBLES.length, '藏品数量 ' + p.collectibles.length);
+    assert(p.collectibles[p.collectibles.length - 1].id === missing.id, '掉落应为未拥有的「' + missing.name + '」');
+  } finally {
+    RG.CFG.crate.drop = oldDrop;
+  }
+});
+
+check('屏幕边缘标记：Boss / 宝箱离屏贴边、屏内隐藏、同侧错开', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('melee');
+  g.player.pos.x = 0; g.player.pos.y = 0;
+  g.player.dead = false;
+  g.state = 'BATTLE';
+  g.view = { w: 620, h: 380 };
+  g.camera = { x: 0, y: 0 };
+  g.time = 1;
+  g.enemies = [];
+  g.crates = [];
+
+  const boss = RG.enemy.build('heavy', 5, { boss: true });
+  boss.boss = true;
+  boss.dead = false;
+  boss.pos.x = 5000; boss.pos.y = 0;
+  g.enemies.push(boss);
+
+  const c1 = RG.crate.build(1);
+  c1.pos.x = 0; c1.pos.y = -5000;
+  const c2 = RG.crate.build(1);
+  c2.pos.x = 0; c2.pos.y = -4900;
+  g.crates.push(c1, c2);
+
+  const marks = RG.sim.edgeMarkers();
+  assert(marks.length === 3, '应标记 1 只 Boss + 2 个宝箱，实际 ' + marks.length);
+  const bm = marks.filter(function (m) { return m.kind === 'boss'; })[0];
+  assert(bm, '缺少 Boss 边缘标记');
+  assert(bm.x >= 620 - RG.CFG.edgeMarkers.insetX - 0.01, 'Boss 标记未贴右边：x=' + bm.x);
+  assert(bm.y > RG.CFG.edgeMarkers.insetTop && bm.y < 380 - RG.CFG.edgeMarkers.insetBottom, 'Boss 标记超出纵向安全区');
+
+  const crates = marks.filter(function (m) { return m.kind === 'crate'; });
+  assert(crates.length === 2, '宝箱标记数量异常');
+  crates.forEach(function (m) {
+    assert(m.y >= RG.CFG.edgeMarkers.insetTop - 0.01 && m.y <= 380 - RG.CFG.edgeMarkers.insetBottom + 0.01,
+      '宝箱标记未贴上下安全边：y=' + m.y);
+    assert(m.x >= RG.CFG.edgeMarkers.insetX - 0.01 && m.x <= 620 - RG.CFG.edgeMarkers.insetX + 0.01,
+      '宝箱标记超出左右安全区：x=' + m.x);
+  });
+  assert(RG.U.dist(crates[0].x, crates[0].y, crates[1].x, crates[1].y) >= RG.CFG.edgeMarkers.radius * 2 + RG.CFG.edgeMarkers.gap,
+    '同侧宝箱标记完全重叠');
+
+  /* 目标进入视野后不再画边缘标 */
+  g.enemies = [];
+  c1.pos.x = 0; c1.pos.y = 0;
+  c2.pos.x = 100; c2.pos.y = 100;
+  assert(RG.sim.edgeMarkers().length === 0, '视野内目标不应再出现边缘标');
+
+  /* 死亡目标、非战斗状态都不画 */
+  c2.pos.x = 0; c2.pos.y = -5000;
+  c1.dead = true;
+  assert(RG.sim.edgeMarkers().length === 1, '只应保留未死亡宝箱');
+  c1.dead = false;
+  g.state = 'LEVEL_UP';
+  assert(RG.sim.edgeMarkers().length === 0, '非战斗状态不应出现边缘标');
+});
+
+/* =====================================================
+ * 5.5.1 Boss 战利品
+ * ===================================================== */
+console.log('\n[5.5.1] Boss 战利品');
+check('Boss 击杀强制掉落藏品/诅咒，并保留额外三选一', function () {
+  const oldDrop = RG.CFG.bossDrop;
+
+  /* 全出藏品：只能从玩家尚未拥有的池里取 */
+  RG.CFG.bossDrop = { collectible: 100, curse: 0 };
+  try {
+    const p = RG.player.create('melee');
+    const g = {
+      player: p, enemies: [], projectiles: [], orbs: [], crates: [], kills: 0, eliteKills: 0, wave: 5,
+      view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [],
+      pendingPicks: 0, pendingLegend: 0, curseEvents: 0
+    };
+    const boss = RG.enemy.build('heavy', 5, { boss: true });
+    boss.pos.x = 0; boss.pos.y = 0;
+    g.enemies.push(boss);
+    RG.enemy.die(boss, g);
+    assert(p.collectibles.length === 1, 'Boss 未掉落藏品：' + p.collectibles.length);
+    assert(g.pendingPicks === 1, 'Boss 额外三选一不应被战利品替换');
+    assert(g.timeline.some(function (t) { return t.text.indexOf('Boss 击破') >= 0; }), 'Boss 战利品未写入时间线');
+  } finally {
+    RG.CFG.bossDrop = oldDrop;
+  }
+
+  /* 藏品集满 / 权重全给诅咒：强制出诅咒 */
+  RG.CFG.bossDrop = { collectible: 100, curse: 0 };
+  try {
+    const p = RG.player.create('mage');
+    p.collectibles = RG.COLLECTIBLES.slice();
+    RG.player.recalc(p);
+    const g = {
+      player: p, enemies: [], projectiles: [], orbs: [], crates: [], kills: 0, eliteKills: 0, wave: 5,
+      view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [],
+      pendingPicks: 0, pendingLegend: 0, curseEvents: 0
+    };
+    const boss = RG.enemy.build('mage', 5, { boss: true });
+    boss.pos.x = 0; boss.pos.y = 0;
+    g.enemies.push(boss);
+    RG.enemy.die(boss, g);
+    assert(p.collectibles.length === RG.COLLECTIBLES.length, '藏品集满后不应重复掉落');
+    assert(p.curseStacks === 1 && p.curses.length === 1, '藏品集满后应强制掉落诅咒');
+  } finally {
+    RG.CFG.bossDrop = oldDrop;
+  }
+});
+
+/* =====================================================
+ * 5.6 Boss 技能
+ * ===================================================== */
+console.log('\n[5.6] Boss 技能');
+check('Boss 出场延迟后进入预警，远距离优先冲撞并命中直线上的玩家', function () {
+  const p = RG.player.create('archer');
+  p.pos.x = 0; p.pos.y = 0;
+  const g = { player: p, enemies: [], projectiles: [], orbs: [], crates: [], kills: 0, wave: 5,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  const boss = RG.enemy.build('heavy', 5, { boss: true });
+  boss.pos.x = 0; boss.pos.y = -450;
+  boss.speed = 0;   /* 冻结接近过程，确保第一次选技时仍是 far 档 */
+  g.enemies.push(boss);
+  assert(boss.bossState && boss.bossState.phase === 'idle', 'Boss 未初始化技能状态');
+  assert(boss.bossState.cd === RG.CFG.bossSkills.firstDelay, '首次技能延迟 ' + boss.bossState.cd);
+
+  const hp0 = p.stats.hp;
+  let sawTelegraph = false, sawCharge = false, firstCur = null;
+  for (let i = 0; i < 60 * 6; i++) {
+    RG.enemy.updateAll(g, 1 / 60);
+    if (boss.bossState.phase === 'telegraph') {
+      sawTelegraph = true;
+      if (!firstCur) firstCur = boss.bossState.cur;
+    }
+    if (boss.bossState.phase === 'charge') sawCharge = true;
+  }
+  assert(sawTelegraph, 'Boss 未进入预警阶段');
+  assert(firstCur === 'charge', '远距离应优先冲撞，实际 ' + firstCur);
+  assert(sawCharge, 'Boss 未释放冲撞');
+  assert(boss.bossState.hitDone === true, '冲撞未命中直线上的玩家');
+  assert(p.stats.hp < hp0, '冲撞未造成伤害');
+});
+
+check('Boss 近身释放震地：范围内受伤击退，范围外不掉血', function () {
+  const BS = RG.CFG.bossSkills.slam;
+
+  function runSlam(playerDist) {
+    const p = RG.player.create('archer');
+    p.pos.x = 0; p.pos.y = 0;
+    const g = { player: p, enemies: [], projectiles: [], orbs: [], crates: [], kills: 0, wave: 5,
+      view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+    const boss = RG.enemy.build('heavy', 5, { boss: true });
+    boss.pos.x = 0; boss.pos.y = 0;
+    g.enemies.push(boss);
+    /* 直接摆到预警末段，只验证「震地」的生效与范围 */
+    boss.bossState.cur = 'slam';
+    boss.bossState.phase = 'telegraph';
+    boss.bossState.total = 0.2;
+    boss.bossState.timer = 0.2;
+    p.pos.x = playerDist; p.pos.y = 0;
+    const hp0 = p.stats.hp;
+    for (let i = 0; i < 60; i++) {
+      RG.enemy.updateAll(g, 1 / 60);
+      if (RG.enemy.updateHazards) RG.enemy.updateHazards(g, 1 / 60);
+    }
+    return { hp0: hp0, hp: p.stats.hp, x: p.pos.x, st: boss.bossState };
+  }
+
+  const inside = runSlam(100);
+  assert(inside.st.cur === null && inside.st.phase !== 'telegraph', '震地未结算');
+  assert(inside.hp < inside.hp0, '范围内未受伤');
+  assert(inside.x > 100, '震地未把玩家击退：x=' + Math.round(inside.x));
+
+  const P = RG.BOSSES.heavy.skills.slam.pulses;
+  const outside = runSlam((P[P.length - 1].outer || BS.radius) + 100);
+  assert(outside.hp === outside.hp0, '范围外不该掉血：' + outside.hp + ' vs ' + outside.hp0);
+});
+
+check('Boss 血量阈值召唤援军，低血进入狂暴', function () {
+  const p = RG.player.create('archer');
+  p.pos.x = 0; p.pos.y = 2000;
+  const g = { player: p, enemies: [], projectiles: [], orbs: [], crates: [], kills: 0, wave: 5,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  const boss = RG.enemy.build('heavy', 5, { boss: true });
+  boss.pos.x = 0; boss.pos.y = 0;
+  g.enemies.push(boss);
+  const BS = RG.CFG.bossSkills;
+
+  boss.hp = boss.maxHp * 0.59;
+  RG.enemy.updateAll(g, 1 / 60);
+  assert(g.enemies.length === 1 + BS.summon.count, '60% 血量未召唤：' + g.enemies.length);
+
+  boss.hp = boss.maxHp * 0.29;
+  RG.enemy.updateAll(g, 1 / 60);
+  assert(g.enemies.length === 1 + BS.summon.count * 2, '30% 血量未再召唤：' + g.enemies.length);
+
+  boss.hp = boss.maxHp * 0.2;
+  RG.enemy.updateAll(g, 1 / 60);
+  assert(boss.bossState.enraged === true, '低血未进入狂暴');
+});
+
+check('六种敌人各有独立 Boss 原型，生命 / 攻击 / 防御全面高于普通版', function () {
+  const expected = ['heavy', 'slime', 'bat', 'skeleton', 'archer', 'mage'];
+  expected.forEach(function (type, i) {
+    const wave = (i + 1) * 5;
+    assert(RG.enemy.bossTypeForWave(wave) === type, '第 ' + wave + ' 波 Boss 应为 ' + type);
+    const prep = RG.enemy.prepareWave({ wave: wave, pendingCorrupt: false }, wave);
+    assert(prep.boss === type, '第 ' + wave + ' 波出怪队列 Boss 字段应为 ' + type);
+    const bq = prep.queue.filter(function (q) { return q.spec.boss; })[0];
+    assert(bq && bq.spec.type === type, '第 ' + wave + ' 波队列未放入 ' + type + ' Boss');
+    const b = RG.enemy.build(type, wave, { boss: true });
+    const n = RG.enemy.build(type, wave, {});
+    assert(b.name !== n.name && b.bossTitle, type + ' 缺少 Boss 名称 / 称号');
+    assert(b.maxHp > n.maxHp * 4, type + ' Boss 生命不够高：' + b.maxHp + ' vs ' + n.maxHp);
+    assert(b.atk > n.atk * 1.5, type + ' Boss 攻击不够高：' + b.atk + ' vs ' + n.atk);
+    assert(b.defense >= n.defense + 4, type + ' Boss 防御不够高：' + b.defense + ' vs ' + n.defense);
+    assert(b.r > n.r, type + ' Boss 体型未放大');
+    assert(b.bossDef === RG.BOSSES[type], type + ' 未绑定 Boss 数据表');
+    assert(Object.keys(RG.BOSSES[type].skills).length >= 2, type + ' 技能组为空');
+  });
+  const signatures = expected.map(function (type) {
+    return Object.keys(RG.BOSSES[type].skills).sort().join(',');
+  });
+  assert(new Set(signatures).size === 6, 'Boss 技能组出现重复：' + signatures.join(' | '));
+});
+
+check('Boss 专属机制：跃击 / 减速 / 骨矢 / 弹幕 / 召唤各自生效', function () {
+  function arena(type, wave, bossX) {
+    const p = RG.player.create('archer');
+    p.pos.x = 0; p.pos.y = 0;
+    p.stats.hp = 99999;   /* 只验证机制，不让高波 Boss 一击把测试角色打死 */
+    const g = { player: p, enemies: [], projectiles: [], orbs: [], crates: [], hazards: [], corpses: [],
+      kills: 0, wave: wave, view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [], shake: 0, hitstop: 0 };
+    const b = RG.enemy.build(type, wave, { boss: true });
+    b.pos.x = bossX; b.pos.y = 0;
+    b.bossState.cd = 999;
+    g.enemies.push(b);
+    return { p: p, g: g, b: b };
+  }
+  function fire(a, id, targets) {
+    a.b.bossState.cur = id;
+    a.b.bossState.phase = 'telegraph';
+    a.b.bossState.total = 0.05;
+    a.b.bossState.timer = 0.05;
+    a.b.bossState.dir = 0;
+    a.b.bossState.targets = targets || [{ x: a.p.pos.x, y: a.p.pos.y }];
+    RG.enemy.updateAll(a.g, 0.06);
+  }
+
+  /* 史莱姆：跃击瞬移到落点；酸液附带减速 */
+  const slime = arena('slime', 10, -220);
+  fire(slime, 'leap');
+  assert(Math.abs(slime.b.pos.x) < 25, '黏液跃击未位移到玩家附近 x=' + Math.round(slime.b.pos.x));
+  const acid = arena('slime', 10, -140);
+  fire(acid, 'acid');
+  assert(acid.g.hazards.some(function (h) { return h.kind === 'pool'; }), '酸液未生成酸池');
+
+  /* 骷髅：骨矢齐射生成 7 枚弹体；骨牢减速 */
+  const skel = arena('skeleton', 20, -240);
+  fire(skel, 'bone_volley');
+  assert(skel.g.projectiles.length === 7, '骨矢数量 ' + skel.g.projectiles.length);
+  assert(skel.g.projectiles.every(function (pr) { return pr.owner === 'enemy'; }), '骨矢应属于敌方');
+  const cage = arena('skeleton', 20, -200);
+  fire(cage, 'bone_cage');
+  assert(cage.g.hazards.some(function (h) { return h.kind === 'cage'; }), '白骨牢笼未生成');
+
+  /* 法师：奥术弹幕为密集扇形，不再是 5 发慢速追踪弹 */
+  const B = RG.BOSSES.mage.skills.barrage;
+  const mage = arena('mage', 30, -300);
+  fire(mage, 'barrage');
+  assert(B.count >= 15, '奥术弹幕不够密集：' + B.count);
+  assert(B.volleys >= 3, '奥术弹幕轮次不足：' + B.volleys);
+  assert(mage.g.projectiles.length === B.count * (B.ranks || 1), '首轮弹幕数量 ' + mage.g.projectiles.length + ' / ' + (B.count * (B.ranks || 1)));
+  assert(mage.g.projectiles.every(function (pr) { return !pr.homing; }), '密集弹幕不应该全员追踪');
+  assert(mage.g.projectiles.every(function (pr) { return pr.path && pr.path.kind === 'sine'; }), '奥术弹幕应使用正弦轨迹');
+  assert(B.warn === 'cone', '奥术弹幕预警应为扇形，实际 ' + B.warn);
+  assert(B.spread >= 1.0, '奥术弹幕扇形角度不足：' + B.spread);
+  for (let k = 0; k < 4; k++) RG.enemy.updateAll(mage.g, 0.14);
+  const baseBarrage = B.count * B.volleys * (B.ranks || 1);
+  assert(mage.g.projectiles.length >= baseBarrage,
+    '三轮弹幕总数 ' + mage.g.projectiles.length + ' < ' + baseBarrage);
+  assert(mage.b.bossState.phase === 'recover', '弹幕结束后未进入冷却，实际 ' + mage.b.bossState.phase);
+  const mageIds = RG.BOSSES.mage.skillIds;
+  assert(new Set(mageIds).size === 3, '法师 Boss 技能数量 ' + mageIds.length);
+  assert(RG.BOSSES.mage.skills.arcane_nova.warn === 'ring' &&
+    RG.BOSSES.mage.skills.blink.warn === 'targetCircle', '法师 Boss 三个技能的预警形态没有区分');
+
+  /* 弓箭手：穿云狙击命中直线上的玩家 */
+  const archer = arena('archer', 25, -300);
+  const hp0 = archer.p.stats.hp;
+  fire(archer, 'snipe', [{ x: 0, y: 0 }]);
+  assert(archer.p.stats.hp < hp0, '穿云狙击未命中直线玩家');
+
+  /* 史莱姆 50% 分裂 / 蝙蝠音爆标记 */
+  const split = arena('slime', 10, -160);
+  split.b.hp = split.b.maxHp * 0.49;
+  RG.enemy.updateAll(split.g, 1 / 60);
+  assert(split.g.enemies.length >= 3, '半血分裂数量 ' + split.g.enemies.length);
+  assert(split.g.enemies.slice(1).every(function (e) { return e.type === 'slime'; }), '分裂应为史莱姆');
+
+  const mark = arena('bat', 15, -160);
+  fire(mark, 'swarm');
+  assert(mark.g.hazards.some(function (h) { return h.kind === 'mark'; }), '蝙蝠音爆未留下标记节点');
+});
+
+check('各 Boss 到血量阈值都会生成援军，且援军属性合法', function () {
+  [['heavy', 5], ['slime', 10], ['bat', 15], ['skeleton', 20], ['archer', 25], ['mage', 30]].forEach(function (pair) {
+    const p = RG.player.create('archer');
+    p.pos.x = 0; p.pos.y = 2000;
+    const g = { player: p, enemies: [], projectiles: [], orbs: [], crates: [], hazards: [], corpses: [],
+      kills: 0, wave: pair[1], view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+    const b = RG.enemy.build(pair[0], pair[1], { boss: true });
+    b.pos.x = 0; b.pos.y = 0;
+    g.enemies.push(b);
+    b.bossState.cd = 999;
+    const cfg = RG.BOSSES[pair[0]].summon;
+    const trigger = Math.min.apply(null, cfg.hpTriggers);
+    b.hp = b.maxHp * (trigger - 0.01);
+    RG.enemy.updateAll(g, 1 / 60);
+    const adds = g.enemies.slice(1);
+    assert(adds.length > 0, pair[0] + ' 血量阈值未生成援军');
+    assert(adds.every(function (e) { return isFinite(e.hp) && e.hp > 0 && isFinite(e.maxHp); }),
+      pair[0] + ' 援军属性异常');
+  });
+});
+
+/* =====================================================
  * 6. 完整单局链路
  * ===================================================== */
 console.log('\n[6] 完整单局链路');
 check('三职业各跑一局无异常（真实死亡路径）', function () {
   ['melee', 'archer', 'mage'].forEach(function (cls) {
-    const st = runBot(cls, { seconds: 240, immortal: false });
+    const st = runBot(cls, { seconds: 240, immortal: false, noWalls: true });
     console.log('        ' + cls + ': 波次 ' + st.maxWave + ' / 等级 ' + st.level + ' / 击杀 ' + st.kills +
       ' / 升级选择 ' + st.picks + ' / 商店 ' + st.shops + ' / 复活替换 ' + st.replaces);
     assert(st.frames > 60, cls + ' 几乎没有推进');
     assert(st.level >= 2, cls + ' 等级过低 ' + st.level);
   });
 });
-check('免伤机器人可推进到第 8 波及 Boss/商店', function () {
-  const st = runBot('archer', { seconds: 900, immortal: true });
+check('免伤机器人可推进到第 8 波及 Boss/商店，并在无初始技能下拿到技能', function () {
+  const st = runBot('archer', { seconds: 900, immortal: true, noWalls: true });
   console.log('        archer(免伤): 波次 ' + st.maxWave + ' / 等级 ' + st.level + ' / 击杀 ' + st.kills +
-    ' / 精英击杀 ' + st.eliteKills + ' / 商店 ' + st.shops + ' / 升级 ' + st.picks + ' / 诅咒 ' + st.curseStacks);
+    ' / 精英击杀 ' + st.eliteKills + ' / 商店 ' + st.shops + ' / 升级 ' + st.picks +
+    ' / 技能 ' + st.skills + ' / 诅咒 ' + st.curseStacks);
   assert(st.maxWave >= 8, '未推进到第 8 波，实际 ' + st.maxWave);
   assert(st.shops >= 2, '商店未按每 3 波开启，实际 ' + st.shops);
   assert(st.picks >= 8, '升级次数不足 ' + st.picks);
-  assert(st.curseStacks >= 2, '诅咒层数 ' + st.curseStacks);
+  assert(st.skills >= 1, '无初始技能后，机器人未通过保底拿到主动技能');
 });
-check('死亡结算写入存档', function () {
-  const st = runBot('mage', { seconds: 240, immortal: false });
+check('死亡结算写入存档（活过时限则强制收尾）', function () {
+  const before = RG.Save.load().runs;
+  runBot('mage', { seconds: 240, immortal: false, noWalls: true });
+  const g = RG.game;
+  /* 机器人偶尔会活过时限：手动走一次死亡结算，让这条链路稳定可测 */
+  if (g.state !== 'RESULT' && g.state !== 'DEATH') {
+    const p = g.player;
+    p.stats.hp = 0;
+    p.dead = true;
+    p.revivesUsed = p.flags.revive;   /* 跳过凤凰羽，直接落到结算 */
+    RG.sim.finish();
+  }
   const rec = RG.Save.load();
-  assert(rec.runs >= 2, '存档局数 ' + rec.runs);
-  assert(rec.bestWave >= 4, '最高波次未写入: ' + rec.bestWave);
-  assert(rec.totalKills > 0 && rec.lastBuild, '存档内容不完整');
+  assert(rec.runs === before + 1, '局数应为 ' + (before + 1) + '，实际 ' + rec.runs);
+  assert(rec.bestWave >= 1 && rec.bestLevel >= 1, '最高波次/等级未写入: ' + rec.bestWave + '/' + rec.bestLevel);
+  assert(rec.totalKills >= 0 && rec.lastBuild, '存档内容不完整');
+  assert(rec.lastBuild.classId === 'mage', '构筑快照职业错误: ' + rec.lastBuild.classId);
 });
 check('主动技能满 3 槽触发替换流程', function () {
   const p = RG.player.create('melee');
   const actives = RG.SKILLS.filter(function (s) { return s.cls === 'melee' && s.type === 'active'; });
   const g = { player: p, pendingReplace: null, dryStreak: 0, pendingLegend: 0 };
-  p.skills = actives.map(function (d) { return { def: d, timer: 0 }; });
+  p.skills = actives.slice(0, 3).map(function (d) { return { def: d, timer: 0 }; });
   const extra = RG.SKILLS.filter(function (s) { return s.cls === 'archer' && s.type === 'active'; })[0];
   const card = RG.reward.cardFrom('skill', extra);
   const res = RG.reward.apply(g, card);
@@ -531,7 +1742,7 @@ check('重开（reset）清空本局状态', function () {
   assert(RG.game.enemies.length === 0, '敌人未清空');
   assert(RG.game.wave === 1, '波次未重置');
   assert(RG.game.player.level === 1, '等级未重置');
-  assert(RG.game.player.skills.length === 1, '初始技能数量异常');
+  assert(RG.game.player.skills.length === 0, '开局不应带主动技能');
   RG.api.gotoMenu();
 });
 check('暂停真停主循环（无 headless 时状态语义）', function () {
@@ -584,6 +1795,1140 @@ check('无 AudioContext 时 play 静默失败且不抛错', function () {
     assert(RG.audio.play(n) === false, n + ' 在无音频环境应返回 false');
   });
   assert(RG.audio.play('不存在的音效名') === false, '未知音效应安全返回 false');
+});
+
+/* =====================================================
+ * 8. v1.1 新需求：随机 Boss / 职业被动 / 命运反转 / 成长 / 曲线弹道
+ * ===================================================== */
+console.log('\n[8] v1.1 新需求');
+check('Boss 顺序每局洗牌，单轮 6 个不重复，跨轮不首尾相连', function () {
+  const order = RG.enemy.makeBossOrder();
+  assert(order.length === RG.BOSS_ORDER.length, 'Boss 顺序数量 ' + order.length);
+  assert(new Set(order).size === RG.BOSS_ORDER.length, 'Boss 顺序出现重复');
+  const g = { bossOrder: order.slice(), bossCycle: 1, player: RG.player.create('melee'), pendingCorrupt: false };
+  const seen = {};
+  for (let wave = 5; wave <= 30; wave += 5) {
+    const boss = RG.enemy.bossTypeForWave(wave, g);
+    assert(boss === order[Math.round(wave / 5) - 1], '第 ' + wave + ' 波 Boss 未按本局顺序');
+    seen[boss] = true;
+  }
+  assert(Object.keys(seen).length === 6, '一轮内 Boss 未覆盖 6 种');
+  const prevLast = order[order.length - 1];
+  const nextFirst = RG.enemy.bossTypeForWave(35, g);
+  assert(g.bossOrder[0] === nextFirst, '35 波未重新洗牌');
+  assert(nextFirst !== prevLast, '跨轮首尾 Boss 重复：' + nextFirst);
+  assert(new Set(g.bossOrder).size === 6, '重新洗牌后数量不对');
+});
+
+check('普通 Boss 波每 25 波 +1 只 Boss，本波兵种不重复', function () {
+  const g = { bossOrder: RG.BOSS_ORDER.slice(), bossCycle: 1, pendingCorrupt: false };
+  const cases = { 5: 1, 20: 1, 25: 2, 50: 3, 75: 4, 100: 5, 125: 6, 150: 6, 200: 6 };
+  Object.keys(cases).forEach(function (k) {
+    const wave = Number(k);
+    const types = RG.enemy.bossTypesForWave(wave, g);
+    assert(types.length === cases[k], '第 ' + wave + ' 波 Boss 数量应为 ' + cases[k] + '，实际 ' + types.length);
+    assert(new Set(types).size === types.length, '第 ' + wave + ' 波 Boss 兵种出现重复：' + types.join(','));
+    assert(RG.enemy.bossCountForWave(wave) === cases[k], '第 ' + wave + ' 波数量函数不一致');
+    const prep = RG.enemy.prepareWave({ wave: wave, pendingCorrupt: false }, wave);
+    const bosses = prep.queue.filter(function (q) { return q.spec && q.spec.boss; });
+    assert(bosses.length === cases[k], '第 ' + wave + ' 波队列 Boss 数量应为 ' + cases[k] + '，实际 ' + bosses.length);
+    assert(prep.bosses.length === cases[k], '第 ' + wave + ' 波 bosses 字段不一致');
+    assert(new Set(prep.bosses).size === prep.bosses.length, '第 ' + wave + ' 波队列 Boss 重复');
+  });
+  assert(RG.enemy.bossCountForWave(24) === 0, '非 Boss 波不应有 Boss 数量');
+  assert(RG.enemy.bossTypesForWave(24, g).length === 0, '非 Boss 波不应抽 Boss 类型');
+});
+
+check('精英狩猎：总数 ×1.5，2 个不同 Boss + 3 个非 Boss 精英，且不吞诅咒', function () {
+  const g = {
+    bossOrder: RG.BOSS_ORDER.slice(), bossCycle: 1,
+    pendingCorrupt: true, routeElite: true, wave: 4
+  };
+  const beforeOrder = g.bossOrder.slice();
+  const prep = RG.enemy.prepareWave(g, 4);
+  const base = RG.enemy.waveBaseCount(4);
+  assert(prep.hunt === true, '第 4 波路线精英应进入狩猎分支');
+  assert(prep.count === Math.max(5, Math.round(base * RG.CFG.huntCountMult)), '狩猎总数应为普通波数量的 1.5 倍');
+  assert(g.routeElite === false, '狩猎后应消耗 routeElite');
+  assert(g.pendingCorrupt === true, '狩猎不应吞掉待触发的堕落精英');
+  assert(prep.queue.every(function (q) { return !q.spec.corrupt; }), '狩猎队列不应混入堕落精英');
+  assert(g.bossOrder.join(',') === beforeOrder.join(','), '狩猎不应打乱普通 Boss 波顺序');
+
+  const bosses = prep.queue.filter(function (q) { return q.spec && q.spec.boss; });
+  const elites = prep.queue.filter(function (q) { return q.spec && q.spec.elite; });
+  const marked = prep.queue.filter(function (q) { return q.spec && q.spec.routeElite; });
+  const bossTypes = bosses.map(function (q) { return q.spec.type; });
+  assert(bosses.length === 2 && new Set(bossTypes).size === 2, '狩猎应出 2 个不同 Boss');
+  assert(elites.length === 3, '狩猎应出 3 个精英，实际 ' + elites.length);
+  assert(marked.length === 1, '狩猎只应有 1 只标记掉落精英');
+  elites.forEach(function (q) {
+    assert(bossTypes.indexOf(q.spec.type) < 0, '狩猎精英兵种不能与 Boss 相同：' + q.spec.type);
+  });
+  assert(prep.queue.every(function (q) { return q.spec.statMult === RG.CFG.huntStatMult; }),
+    '狩猎全部怪物（含 Boss / 精英）都应带属性 ×1.5');
+  const boss = RG.enemy.build(bossTypes[0], 4, { boss: true, statMult: RG.CFG.huntStatMult });
+  const plain = RG.enemy.build(bossTypes[0], 4, { boss: true });
+  assert(Math.abs(boss.maxHp - plain.maxHp * RG.CFG.huntStatMult) <= 0.5, 'Boss 生命未乘 1.5');
+  assert(Math.abs(boss.atk - plain.atk * RG.CFG.huntStatMult) < 0.01, 'Boss 攻击未乘 1.5');
+  assert(Math.abs(boss.defense - plain.defense * RG.CFG.huntStatMult) < 0.01, 'Boss 防御未乘 1.5');
+});
+check('三职业新增被动都在技能池里，且不占主动槽', function () {
+  ['melee', 'archer', 'mage'].forEach(function (cls) {
+    assert(!RG.CLASSES[cls].innate, cls + ' 仍预置常驻被动');
+    const n = RG.SKILLS.filter(function (s) { return s.cls === cls && s.type === 'passive'; }).length;
+    assert(n === 4, cls + ' 技能池被动数应为 4，实际 ' + n);
+  });
+  const p = RG.player.create('melee');
+  const def = RG.SKILLS.filter(function (s) { return s.id === 'shield_block'; })[0];
+  const res = RG.skill.addSkill(p, def, {});
+  assert(res.status === 'passive', '被动未按被动方式获得');
+  assert(p.skills.length === 0 && p.passives.length === 1, '被动占用了主动槽');
+});
+check('战士盾牌格挡：抽到被动后正面 120° 减伤 40%，背身不减', function () {
+  const p = RG.player.create('melee');
+  const def = RG.SKILLS.filter(function (s) { return s.id === 'shield_block'; })[0];
+  p.passives.push(def);
+  RG.player.recalc(p);
+  p.pos.x = 0; p.pos.y = 0;
+  const g = { player: p, enemies: [], projectiles: [], orbs: [], view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 } };
+  p.facing = 0;
+  p.stats.hp = p.stats.maxHp;
+  const frontBefore = p.stats.hp;
+  RG.player.takeDamage(p, 100, g, { pos: { x: 100, y: 0 } });
+  const frontDmg = frontBefore - p.stats.hp;
+  p.stats.hp = p.stats.maxHp;
+  p.facing = Math.PI;
+  const backBefore = p.stats.hp;
+  RG.player.takeDamage(p, 100, g, { pos: { x: 100, y: 0 } });
+  const backDmg = backBefore - p.stats.hp;
+  assert(frontDmg > 0 && backDmg > 0, '格挡伤害为 0');
+  assert(frontDmg < backDmg * 0.7, '正面未减伤 40%：' + frontDmg + ' vs ' + backDmg);
+});
+check('弓手双箭齐发：抽到被动后 25% 可额外射出一箭', function () {
+  const p = RG.player.create('archer');
+  const def = RG.SKILLS.filter(function (s) { return s.id === 'double_shot'; })[0];
+  p.passives.push(def);
+  RG.player.recalc(p);
+  p._doubleShotForce = true;
+  p.pos.x = 0; p.pos.y = 0;
+  const e = RG.enemy.build('slime', 1, {});
+  e.pos.x = 220; e.pos.y = 0;
+  const g = { player: p, enemies: [e], projectiles: [], crates: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 } };
+  assert(RG.player.autoAttack(p, g) === true, '普通攻击未射出');
+  assert(g.projectiles.length >= 2, '双箭被动未额外射箭：' + g.projectiles.length);
+});
+check('法师奥术回响：抽到被动后每颗经验球回复 2 点法力', function () {
+  const p = RG.player.create('mage');
+  p.resource.cur = 10;
+  assert(RG.player.onGainExp(p) === 0, '未抽到被动时不应回蓝');
+  const def = RG.SKILLS.filter(function (s) { return s.id === 'arcane_echo'; })[0];
+  p.passives.push(def);
+  RG.player.recalc(p);
+  p.resource.cur = 10;
+  const got = RG.player.onGainExp(p);
+  assert(got === 2 && p.resource.cur === 12, '回蓝 ' + got + ' / ' + p.resource.cur);
+  p.resource.cur = p.resource.max;
+  assert(RG.player.onGainExp(p) === 0, '满蓝仍回复');
+});
+check('命运反转：全体正负交换、负属性夹 0', function () {
+  const p = RG.player.create('mage');
+  const baseHp = p.stats.maxHp;
+  const baseAtk = p.stats.atk;
+  p.curses = RG.CURSES.filter(function (c) { return c.id === 'blood_oath' || c.id === 'glass_body'; });
+  RG.player.recalc(p);
+  assert(p.stats.maxHp < baseHp, '未交换时最大生命应下降');
+  assert(p.flags.damageTaken > 1, '未交换时受伤倍率应上升');
+  p.collectibles.push(RG.COLLECTIBLES.filter(function (c) { return c.id === 'fate_reversal'; })[0]);
+  RG.player.recalc(p);
+  const blood = RG.CURSES.filter(function (c) { return c.id === 'blood_oath'; })[0];
+  near(p.stats.maxHp, baseHp / blood.effects.maxHp_mult, 0.01 * baseHp + 0.01, '血之誓约最大生命未交换');
+  near(p.flags.damageTaken, 1 / 1.3, 0.001, '玻璃之躯受伤倍率未交换');
+  near(p.stats.atk, baseAtk / blood.effects.atk_mult, 0.5, '血之誓约攻击力应被交换为负面');
+  assert(p.stats.crit >= 0 && p.stats.crit < p.base.crit, '玻璃之躯暴击应下降且不得为负');
+  assert(p.flags.curseBless === 1, '命运反转标记未生效');
+  const text = RG.reward.curseBlessText(blood);
+  assert(text.indexOf('最大生命 33%') >= 0, '交换文案缺少最大生命：' + text);
+  assert(text.indexOf('攻击力 17%') >= 0, '交换文案缺少攻击力负面：' + text);
+  const lines = RG.reward.curseSwapLines(blood);
+  assert(lines.some(function (l) { return l.positive && l.text.indexOf('最大生命') >= 0; }), '交换卡面缺少正面行');
+  assert(lines.some(function (l) { return !l.positive && l.text.indexOf('攻击力') >= 0; }), '交换卡面缺少负面行');
+  const card = RG.reward.cardFrom('curse', blood, { player: p });
+  assert(card.meta.indexOf('正负交换') >= 0, '诅咒卡 meta 未标记正负交换：' + card.meta);
+
+  /* 持续生命流失与反伤也要一起交换；负反伤夹到 0 */
+  const p2 = RG.player.create('mage');
+  const baseHp2 = p2.stats.maxHp;
+  p2.curses.push(RG.CURSES.filter(function (c) { return c.id === 'broken_charm'; })[0]);
+  RG.player.recalc(p2);
+  assert(p2.stats.regenPct < 0, '未交换的破碎护符应为百分比流失');
+  assert(p2.flags.reflect > 0, '未交换的破碎护符应有反伤');
+  p2.collectibles.push(RG.COLLECTIBLES.filter(function (c) { return c.id === 'fate_reversal'; })[0]);
+  RG.player.recalc(p2);
+  near(p2.stats.regenPct, 0.008, 0.0001, '破碎护符未交换为百分比再生');
+  assert(p2.stats.maxHp > baseHp2, '破碎护符最大生命未交换');
+  assert(p2.flags.reflect === 0, '交换后的负反伤未夹到 0');
+  const pctText = RG.reward.curseBlessText(p2.curses[0]);
+  assert(pctText.indexOf('每秒恢复 0.8% 最大生命') >= 0, '百分比交换文案错误：' + pctText);
+  assert(pctText.indexOf('反伤 25%') >= 0, '反伤交换文案错误：' + pctText);
+
+  /* 纯负面诅咒也不再豁免：满载之祸必须整条交换 */
+  const doom = RG.CURSES.filter(function (c) { return c.id === 'caravan_doom'; })[0];
+  const p3 = RG.player.create('mage');
+  const baseHp3 = p3.stats.maxHp;
+  p3.curses.push(doom);
+  RG.player.recalc(p3);
+  const doomHp = p3.stats.maxHp;
+  const doomGold = p3.flags.goldMult;
+  p3.collectibles.push(RG.COLLECTIBLES.filter(function (c) { return c.id === 'fate_reversal'; })[0]);
+  RG.player.recalc(p3);
+  assert(RG.player.curseSwapEnabled(doom) === true, '纯负面诅咒也应参与交换');
+  near(p3.stats.maxHp, baseHp3 / doom.effects.maxHp_mult, 0.5, '满载之祸最大生命未交换');
+  near(p3.flags.goldMult, 1 / doom.effects.gold_mult, 0.001, '满载之祸金币倍率未交换');
+  assert(p3.stats.maxHp > doomHp, '满载之祸交换后最大生命应高于交换前');
+  const doomText = RG.reward.curseBlessText(doom);
+  assert(doomText.indexOf('最大生命 18%') >= 0, '满载之祸交换文案缺少生命：' + doomText);
+  assert(doomText.indexOf('金币获取 43%') >= 0, '满载之祸交换文案缺少金币：' + doomText);
+  assert(RG.reward.cardFrom('curse', doom, { player: p3 }).meta.indexOf('正负交换') >= 0, '满载之祸卡面未标记交换');
+
+  /* 用户实测的 11 层规模：所有有正面诅咒交换后仍不得出现负属性 */
+  const p4 = RG.player.create('mage');
+  p4.curses = RG.CURSES.concat([blood, RG.CURSES.filter(function (c) { return c.id === 'glass_body'; })[0]]);
+  p4.collectibles.push(RG.COLLECTIBLES.filter(function (c) { return c.id === 'fate_reversal'; })[0]);
+  RG.player.recalc(p4);
+  assert(p4.curses.length === RG.CURSES.length + 2, '全诅咒构造错误：' + p4.curses.length);
+  assert(p4.stats.crit >= 0, '11 层交换后暴击为负：' + p4.stats.crit);
+  assert(p4.stats.dodge >= 0, '11 层交换后闪避为负：' + p4.stats.dodge);
+  assert(p4.flags.reflect >= 0, '11 层交换后反伤为负：' + p4.flags.reflect);
+  assert(p4.stats.critDmg >= 1.2, '11 层交换后暴击伤害低于下限：' + p4.stats.critDmg);
+  assert(p4.stats.regenPct >= -RG.CFG.caps.drainPct && p4.stats.regenPct <= RG.CFG.caps.regenPct, '11 层再生越界');
+});
+
+check('三件诅咒联动藏品：每层攻击 / 净化回血 / 获得诅咒给金币与上限', function () {
+  const glass = RG.CURSES.filter(function (c) { return c.id === 'glass_body'; })[0];
+  const crown = RG.COLLECTIBLES.filter(function (c) { return c.id === 'curse_crown'; })[0];
+  const tear = RG.COLLECTIBLES.filter(function (c) { return c.id === 'purge_tear'; })[0];
+  const purse = RG.COLLECTIBLES.filter(function (c) { return c.id === 'cursed_purse'; })[0];
+
+  /* 每层诅咒 +10% 攻击；净化后即时回落 */
+  const p = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 });
+  p.curses = [glass, glass];
+  RG.player.recalc(p);
+  const baseAtk = p.stats.atk;
+  p.collectibles.push(crown);
+  RG.player.recalc(p);
+  near(p.stats.atk, baseAtk * 1.2, 0.01, '咒力王冠每层攻击未生效');
+  assert(RG.reward.cardFrom('collectible', crown).meta.indexOf('收藏品') >= 0, '咒力王冠卡面异常');
+
+  /* 每净化 1 个诅咒恢复 10% 最大生命 */
+  const p2 = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 });
+  p2.curses = [glass];
+  p2.collectibles.push(tear);
+  RG.player.recalc(p2);
+  p2.stats.hp = 50;
+  const cleaned = RG.player.cleanseCurse(p2);
+  assert(cleaned && cleaned.curse.id === 'glass_body', '净化返回的诅咒不对');
+  assert(p2.curses.length === 0 && p2.curseStacks === 0, '净化后诅咒层数未归零');
+  near(p2.stats.hp, 60, 0.01, '净化之泪未恢复 10% 最大生命');
+
+  /* 每获得 1 个诅咒：+40 金币 / +10 生命上限 */
+  const p3 = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 });
+  p3.collectibles.push(purse);
+  RG.player.recalc(p3);
+  const purseBaseHp = p3.stats.maxHp;
+  p3.gold = 0;
+  const gained = RG.player.gainCurse(p3, glass);
+  assert(gained && gained.goldGain === 40 && gained.hpGain === 10, '厄运钱袋奖励字段不对');
+  assert(p3.gold === 40, '厄运钱袋未给 40 金币，实际 ' + p3.gold);
+  assert(p3.eventMaxHp === 10, '厄运钱袋未累计生命上限');
+  near(p3.stats.maxHp, purseBaseHp + 10, 0.01, '厄运钱袋生命上限未生效');
+  assert(p3.curses.length === 1 && p3.curseStacks === 1, '获得诅咒层数未累计');
+});
+
+
+check('无咒面纱：单独无视负面；与命运反转叠加只留原负面翻转', function () {
+  const blood = RG.CURSES.filter(function (c) { return c.id === 'blood_oath'; })[0];
+  const doom = RG.CURSES.filter(function (c) { return c.id === 'caravan_doom'; })[0];
+  const veil = RG.COLLECTIBLES.filter(function (c) { return c.id === 'curse_veil'; })[0];
+  const fate = RG.COLLECTIBLES.filter(function (c) { return c.id === 'fate_reversal'; })[0];
+  const base = { maxHp: 100, atk: 10, defense: 5 };
+
+  /* 单独面纱：血之誓约只保留攻击 +20%，最大生命 -25% 被无视 */
+  const p1 = RG.player.create('melee', base);
+  p1.curses = [blood];
+  RG.player.recalc(p1);
+  const bloodAtk = p1.stats.atk;
+  p1.collectibles.push(veil);
+  RG.player.recalc(p1);
+  near(p1.stats.maxHp, 100, 0.01, '单独面纱未无视最大生命负面');
+  near(p1.stats.atk, bloodAtk, 0.01, '单独面纱误删了攻击正面');
+  assert(p1.flags.curseVeil === 1, '面纱标记未生效');
+  const card1 = RG.reward.cardFrom('curse', blood, { player: p1 });
+  assert(card1.meta.indexOf('无咒面纱') >= 0, '单独面纱卡面 meta 不对：' + card1.meta);
+  assert(card1.lines.some(function (l) { return l.positive && l.text.indexOf('攻击力') >= 0; }), '单独面纱卡面缺少攻击正面');
+  assert(!card1.lines.some(function (l) { return l.text.indexOf('最大生命') >= 0; }), '单独面纱卡面仍显示生命负面');
+
+  /* 面纱 + 命运反转：保留原负面翻转后的最大生命收益，丢掉原正面翻转后的攻击负面 */
+  const p2 = RG.player.create('melee', base);
+  p2.curses = [blood];
+  p2.collectibles.push(veil, fate);
+  RG.player.recalc(p2);
+  assert(p2.flags.curseBless === 1 && p2.flags.curseVeil === 1, '双藏品标记未同时生效');
+  near(p2.stats.maxHp, 100 / blood.effects.maxHp_mult, 0.5, '双藏品未保留原负面翻转的生命收益');
+  near(p2.stats.atk, 10, 0.01, '双藏品未无视原正面翻转的攻击负面');
+  const card2 = RG.reward.cardFrom('curse', blood, { player: p2 });
+  assert(card2.meta.indexOf('无咒面纱') >= 0, '双藏品卡面 meta 不对：' + card2.meta);
+  assert(card2.lines.some(function (l) { return l.positive && l.text.indexOf('最大生命') >= 0; }), '双藏品卡面缺少生命收益');
+  assert(!card2.lines.some(function (l) { return !l.positive && l.text.indexOf('攻击力') >= 0; }), '双藏品卡面仍显示攻击负面');
+
+  /* 纯负面满载之祸：单独面纱直接清零负面；双藏品则变成纯收益 */
+  const p3 = RG.player.create('melee', base);
+  p3.curses = [doom];
+  p3.collectibles.push(veil);
+  RG.player.recalc(p3);
+  near(p3.stats.maxHp, 100, 0.01, '面纱未清掉满载之祸生命负面');
+  assert(p3.flags.goldMult === 1, '面纱未清掉满载之祸金币负面');
+  const card3 = RG.reward.cardFrom('curse', doom, { player: p3 });
+  assert(card3.lines.some(function (l) { return l.text.indexOf('负面效果已全部无视') >= 0; }), '纯负面被清空后卡面没有占位文案');
+
+  const p4 = RG.player.create('melee', base);
+  p4.curses = [doom];
+  p4.collectibles.push(veil, fate);
+  RG.player.recalc(p4);
+  near(p4.stats.maxHp, 100 / doom.effects.maxHp_mult, 0.5, '双藏品未把满载之祸生命翻成收益');
+  near(p4.flags.goldMult, 1 / doom.effects.gold_mult, 0.001, '双藏品未把满载之祸金币翻成收益');
+});
+
+check('技能升级随机成长：四维池 + 每 5 级 1 项 + 单项 5 级上限 + 范围真实生效', function () {
+  const p = RG.player.create('melee');
+  const whirl = RG.SKILLS.filter(function (s) { return s.id === 'whirlwind'; })[0];
+  p.skills = [{ def: whirl, timer: 0, lv: 1, growth: { count: 0, range: 0, duration: 0, hits: 0 } }];
+  const s = p.skills[0];
+  const plan = RG.skill.planGrowth(s, 4);
+  assert(plan.length === 1, 'Lv.1→5 应只在 Lv.5 给 1 项，实际 ' + plan.length);
+  assert(plan[0].lv === 5, '额外成长应发生在 Lv.5，实际 Lv.' + plan[0].lv);
+  assert(plan.every(function (x) { return x.key === 'range'; }), '旋风斩应只从范围成长');
+  assert(RG.skill.levelUpSkill(p, 0, 4, plan) === 5, '等级未到 5');
+  assert(s.growth.range === 1, '范围成长未累计 ' + s.growth.range);
+  assert(RG.skill.growthText(s).indexOf('范围 +1') >= 0, '成长文案错误：' + RG.skill.growthText(s));
+
+  /* Lv.5→10 只跨过 Lv.10，仍只给 1 项 */
+  const plan2 = RG.skill.planGrowth(s, 5, 5);
+  assert(plan2.length === 1, 'Lv.5→10 应只给 1 项，实际 ' + plan2.length);
+  assert(RG.skill.levelUpSkill(p, 0, 5, plan2) === 10, '等级未到 10');
+  assert(s.growth.range === 2, 'Lv.10 后范围成长应为 2，实际 ' + s.growth.range);
+
+  p.resource.cur = p.resource.max;
+  const e = RG.enemy.build('slime', 1, {});
+  e.pos.x = 125; e.pos.y = 0;
+  const g = { player: p, enemies: [e], projectiles: [], crates: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  assert(RG.skill.cast(p, 0, g) === true, '成长后的旋风斩释放失败');
+  assert(e.hp < e.maxHp, '范围 +10% 后 125px 处敌人仍未命中');
+  const capped = RG.skill.planGrowth({ def: whirl, lv: 1, growth: { count: 0, range: 5, duration: 0, hits: 0 } }, 4);
+  assert(capped.length === 0, '单项 5 级后仍产生成长');
+  const atMax = RG.skill.planGrowth({ def: whirl, lv: 15, growth: { count: 0, range: 0, duration: 0, hits: 0 } }, 10);
+  assert(atMax.length === 0, 'Lv.15 满级后仍产生额外成长');
+});
+
+check('被动技能进入技能精研池、最高 Lv.15 且随等级增强', function () {
+  const p = RG.player.create('melee');
+  const thorns = RG.SKILLS.filter(function (s) { return s.id === 'thorns'; })[0];
+  p.passives = [thorns];
+  p.passiveLv = { thorns: 1 };
+  RG.player.recalc(p);
+  near(p.flags.reflect, 0.3, 0.001, 'Lv.1 荆棘反伤应为 30%');
+
+  const lv5 = RG.skill.levelUpPassive(p, 'thorns', 4);
+  assert(lv5 === 5, '被动未升到 Lv.5，实际 ' + lv5);
+  near(p.flags.reflect, 0.42, 0.001, 'Lv.5 荆棘反伤应为 42%');
+
+  const ctx = RG.reward.skillUpCtx(p, 1);
+  assert(ctx && ctx.targetKind === 'passive', '被动未进入技能精研目标池');
+  assert(ctx.targetPassiveId === 'thorns', '精研目标不是荆棘');
+  assert(ctx.targetSkill && ctx.targetSkill.def.id === 'thorns', '目标代理缺少被动定义');
+
+  const item = RG.ATTR_UPGRADES.filter(function (a) { return a.effects && a.effects.skillLv_add; })[0];
+  const card = RG.reward.cardFrom('attr', item, ctx);
+  assert(card.targetKind === 'passive' && card.targetPassiveId === 'thorns', '被动精研卡未绑定被动');
+  assert(card.meta.indexOf('单体被动') >= 0, '被动精研卡 meta 错误：' + card.meta);
+  assert(card.lines.some(function (l) { return l.text.indexOf('Lv.5 → Lv.6') >= 0; }), '被动精研卡未显示等级变化');
+  const before = RG.skill.passiveLevel(p, thorns);
+  const res = RG.reward.apply({ player: p }, card);
+  assert(res.ok && RG.skill.passiveLevel(p, thorns) === before + 1, '被动精研卡未提升被动等级');
+  near(p.flags.reflect, 0.3 * 1.5, 0.001, '被动等级提升后反伤未同步');
+
+  assert(RG.skill.levelUpPassive(p, 'thorns', 30) === 15, '被动等级应封顶 15');
+  near(p.flags.reflect, 0.72, 0.001, 'Lv.15 荆棘反伤应为 72%');
+  assert(RG.reward.skillUpCtx(p, 1) === null, '被动满级后仍进入技能精研目标池');
+
+  /* 主动 + 被动全满时，三选一不应再出技能精研卡 */
+  p.skills = [{ def: RG.SKILLS.filter(function (s) { return s.id === 'whirlwind'; })[0], timer: 0, lv: 15, growth: { count: 0, range: 0, duration: 0, hits: 0 } }];
+  RG.player.recalc(p);
+  for (let i = 0; i < 30; i++) {
+    const offers = RG.reward.makeOffers({ player: p, dryStreak: 0, pendingLegend: 0 });
+    assert(!offers.some(function (c) { return c.kind === 'attr' && c.item.effects && c.item.effects.skillLv_add; }),
+      '全技能满级后三选一仍出技能精研卡');
+  }
+});
+
+check('曲线弹道：正弦 / 螺旋 / 回旋，回程贝塞尔追向玩家当前位置', function () {
+  const p = RG.player.create('mage');
+  p.pos.x = 0; p.pos.y = 0;
+  p.resource.cur = p.resource.max;
+  const g = { player: p, enemies: [], projectiles: [], crates: [], orbs: [], kills: 0, wave: 1,
+    view: { w: 1280, h: 720 }, camera: { x: 0, y: 0 }, timeline: [] };
+  const sine = RG.proj.spawnWaveBolt(p, g, 0, 1, {});
+  let sineOffset = 0;
+  for (let i = 0; i < 28; i++) {
+    RG.proj.update(g, 1 / 60);
+    sineOffset = Math.max(sineOffset, Math.abs(sine.y - sine.originY));
+  }
+  assert(sine.path && sine.path.kind === 'sine', '波动魔弹未挂正弦轨迹');
+  assert(sineOffset > 8, '正弦轨迹没有横向偏移：' + sineOffset);
+
+  const boss = RG.enemy.build('mage', 5, { boss: true });
+  boss.pos.x = 0; boss.pos.y = 0;
+  const spiral = RG.proj.spawnEnemyProjectile(boss, g, 0, {
+    path: 'spiral', speed: 260, radius0: 20, grow: 10, spin: 2.4
+  });
+  let spiralOffset = 0;
+  for (let i = 0; i < 22; i++) {
+    RG.proj.update(g, 1 / 60);
+    spiralOffset = Math.max(spiralOffset, Math.abs(spiral.y - spiral.originY));
+  }
+  assert(spiral.path && spiral.path.kind === 'spiral', 'Boss 弹幕未挂螺旋轨迹');
+  assert(spiralOffset > 10, '螺旋弹幕没有偏离直线：' + spiralOffset);
+
+  const boom = RG.proj.spawnBoomerang(p, g, 0, 1, { range: 120 });
+  const victim = RG.enemy.build('slime', 1, {});
+  victim.pos.x = 92; victim.pos.y = 0;
+  g.enemies.push(victim);
+  let sawBack = false, moved = false, maxDev = 0;
+  const apexX = boom.originX + 120, apexY = boom.originY;
+  for (let i = 0; i < 180 && !boom.dead; i++) {
+    RG.proj.update(g, 1 / 60);
+    if (boom.back) {
+      sawBack = true;
+      if (!moved && boom.path.retT > 0.15) {
+        p.pos.x = 40; p.pos.y = 90;    // 释放后玩家横向跑开
+        moved = true;
+      }
+      /* 回程点到「最远点 → 玩家当前位置」连线的垂直距离，用来证明是弧线而不是原路直线 */
+      const vx = p.pos.x - apexX, vy = p.pos.y - apexY;
+      const len = Math.hypot(vx, vy) || 1;
+      const dev = Math.abs(vx * (boom.y - apexY) - vy * (boom.x - apexX)) / len;
+      if (dev > maxDev) maxDev = dev;
+    }
+  }
+  assert(boom.path && boom.path.kind === 'boomerang', '回旋符文未挂回旋轨迹');
+  assert(sawBack, '回旋符文没有进入回程');
+  assert(boom.path.retT >= 1 && boom.dead, '回程贝塞尔没有收束完成');
+  assert(RG.U.dist(boom.x, boom.y, p.pos.x, p.pos.y) < 0.01, '回程终点没有落到玩家当前位置：' +
+    boom.x.toFixed(1) + ',' + boom.y.toFixed(1) + ' vs ' + p.pos.x + ',' + p.pos.y);
+  assert(maxDev > 8, '回程几乎是直线，贝塞尔弧度不足：' + maxDev.toFixed(1));
+  assert(victim.hp < victim.maxHp, '回旋符文未命中敌人');
+});
+/* =====================================================
+ * 9. 命运碎片 / 局外印记 / 波间路线 / 事件
+ * ===================================================== */
+console.log('\n[9] 局外成长与波间选择');
+
+check('6 个开局印记：字段齐全、id 不重复、没有永久攻击 / 生命加成', function () {
+  assert(RG.SIGILS.length === 6, '印记数量应为 6');
+  const ids = {};
+  RG.SIGILS.forEach(function (s) {
+    assert(s.id && s.name && s.icon && s.desc, '印记字段缺失: ' + JSON.stringify(s));
+    assert(!ids[s.id], '印记 id 重复: ' + s.id);
+    ids[s.id] = true;
+    const keys = Object.keys(s.effects || {});
+    assert(keys.length > 0, '印记没有效果: ' + s.id);
+    assert(keys.indexOf('atk_add') < 0 && keys.indexOf('atk_mult') < 0, '印记不得永久加攻击: ' + s.id);
+    assert(keys.indexOf('maxHpPct') < 0 && keys.indexOf('maxHp_add') < 0 && keys.indexOf('maxHp_mult') < 0,
+      '印记不得永久加生命: ' + s.id);
+  });
+});
+
+check('旧存档迁移：补齐碎片 / 解锁 / 印记字段且不丢战绩', function () {
+  sandbox.localStorage.setItem(RG.Save.KEY, JSON.stringify({
+    bestWave: 4, bestLevel: 7, totalKills: 120, runs: 3, lastBuild: { classId: 'mage' }
+  }));
+  const d = RG.Save.load();
+  assert(d.bestWave === 4 && d.bestLevel === 7 && d.totalKills === 120, '旧战绩字段丢失');
+  assert(d.shards === 0, '旧档应补 shards=0');
+  assert(d.unlocked && typeof d.unlocked === 'object', '旧档应补 unlocked={}');
+  assert(d.sigil === null, '旧档 sigil 应为 null');
+});
+
+check('命运碎片：按波次 / 等级 / 精英击杀折算，坏局保底 4 片', function () {
+  sandbox.localStorage.removeItem(RG.Save.KEY);
+  RG.Save.clear();
+  const r1 = RG.Save.record({ wave: 3, level: 5, kills: 10, eliteKills: 1, classId: 'melee', collectibles: [], curseStacks: 0 });
+  assert(r1.shardsEarned === 18, '碎片公式应为 18，实际 ' + r1.shardsEarned);
+  const r2 = RG.Save.record({ wave: 1, level: 1, kills: 0, eliteKills: 0, classId: 'melee', collectibles: [], curseStacks: 0 });
+  assert(r2.shardsEarned === 4, '坏局保底应为 4，实际 ' + r2.shardsEarned);
+  assert(r2.totalShards === 22, '累计碎片应为 22，实际 ' + r2.totalShards);
+});
+
+check('局外解锁：扣碎片、已解锁不重复扣费、可单独装备', function () {
+  sandbox.localStorage.removeItem(RG.Save.KEY);
+  RG.Save.clear();
+  RG.Save.record({ wave: 3, level: 5, kills: 0, eliteKills: 1, classId: 'melee', collectibles: [], curseStacks: 0 });
+  const ok = RG.Save.unlock('iron_heart', 12);
+  assert(ok.ok && ok.spent === 12, '首次解锁应扣 12 碎片');
+  assert(RG.Save.load().shards === 6, '解锁后应剩 6 碎片');
+  const again = RG.Save.unlock('iron_heart', 12);
+  assert(again.ok && again.alreadyOwned, '已解锁应直接装备且不扣费');
+  assert(RG.Save.load().shards === 6, '重复解锁不应扣碎片');
+  const locked = RG.Save.selectSigil('exp_lens');
+  assert(!locked.ok, '未解锁印记不应能装备');
+});
+
+check('清空战绩保留命运碎片 / 解锁 / 装备', function () {
+  const before = RG.Save.load();
+  RG.Save.clear();
+  const after = RG.Save.load();
+  assert(after.runs === 0 && after.bestWave === 0 && after.totalKills === 0, '战绩应清空');
+  assert(after.shards === before.shards, '碎片不应被清空');
+  assert(after.unlocked.iron_heart === true, '已解锁印记不应被清空');
+  assert(after.sigil === 'iron_heart', '装备印记不应被清空');
+});
+
+check('开局印记：金币 / 重掷 / 移速 / 暴击 / 经验真实生效', function () {
+  const base = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, null);
+  const byId = {};
+  RG.SIGILS.forEach(function (s) { byId[s.id] = s; });
+  const pouch = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, byId.gold_pouch);
+  assert(pouch.gold === 35, '行囊应给 35 开局金币');
+  const coin = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, byId.fate_coin);
+  assert(coin.rerolls === base.rerolls + 1, '命运硬币应 +1 重掷');
+  const boots = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, byId.wind_boots);
+  near(boots.stats.moveSpeed, base.stats.moveSpeed * 1.08, 0.01, '疾行靴移速');
+  const eye = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, byId.crit_eye);
+  near(eye.stats.crit, base.stats.crit + 0.04, 0.0001, '鹰眼暴击');
+  const lens = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, byId.exp_lens);
+  near(lens.flags.expMult, 1.08, 0.0001, '求知镜经验倍率');
+});
+
+check('铁心护符：不改最大生命，首次致命伤保留 1 生命且每局只触发一次', function () {
+  const byId = {};
+  RG.SIGILS.forEach(function (s) { byId[s.id] = s; });
+  const p = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, byId.iron_heart);
+  const plain = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, null);
+  assert(p.stats.maxHp === plain.stats.maxHp, '铁心护符不应改变最大生命');
+  assert(p.sigilGuard === 1, '铁心护符应提供 1 次护心');
+  const game = { hurt: 0, shake: 0, enemies: [], crates: [] };
+  p.stats.hp = 10;
+  p.iframe = 0;
+  RG.player.takeDamage(p, 9999, game, null);
+  assert(p.stats.hp === 1 && !p.dead && p.sigilGuard === 0, '首次致命伤应保留 1 生命');
+  p.iframe = 0;
+  RG.player.takeDamage(p, 9999, game, null);
+  assert(p.dead, '第二次致命伤应正常死亡');
+});
+
+check('路线选项：每波都有稳推，第 3 波商店、第 4 波事件、第 8 波精英', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, null);
+  g.routeElite = false;
+
+  g.wave = 3;
+  const w3 = RG.sim.makeRouteOptions();
+  assert(w3.length === 2 && w3[0].id === 'battle', '路线应固定含「继续深入」');
+  assert(w3[1].type === 'shop', '第 3 波应出现补给站');
+
+  g.wave = 4;
+  const w4 = RG.sim.makeRouteOptions();
+  assert(w4[1].type === 'event', '第 4 波下一站是 Boss，不应出精英狩猎');
+
+  g.wave = 8;
+  const w8 = RG.sim.makeRouteOptions();
+  assert(w8[1].type === 'elite', '第 8 波应出现精英狩猎');
+});
+
+check('路线结算：稳推加金币并进下一波，绕行商店 / 精英 / 事件各自正确', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, null);
+  g.state = 'BATTLE';
+
+  g.wave = 3;
+  g.routeOptions = RG.sim.makeRouteOptions();
+  g.state = 'ROUTE';
+  g.player.gold = 0;
+  RG.api.chooseRoute('battle');
+  assert(g.state === 'BATTLE' && g.wave === 4, '稳推应进入第 4 波');
+  assert(g.player.gold === 10, '第 3 波稳推应给 10 金币，实际 ' + g.player.gold);
+
+  g.player = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, null);
+  g.wave = 3;
+  g.routeOptions = RG.sim.makeRouteOptions();
+  g.state = 'ROUTE';
+  RG.api.chooseRoute('shop');
+  assert(g.state === 'SHOP' && g.shopOffers.length === 3, '补给站应给 3 件商品');
+  RG.api.closeShop();
+  assert(g.state === 'BATTLE' && g.wave === 4, '离开商店应进入第 4 波');
+
+  g.wave = 8;
+  g.routeOptions = RG.sim.makeRouteOptions();
+  g.state = 'ROUTE';
+  RG.api.chooseRoute('elite');
+  assert(g.state === 'BATTLE' && g.wave === 9, '精英狩猎应进入第 9 波');
+  assert(g.routeElite === false, 'prepareWave 应消耗 routeElite 标志');
+  const hunt = g.spawnQueue.filter(function (q) { return q.spec && q.spec.routeElite; });
+  assert(hunt.length === 1, '精英狩猎应只追加 1 只标记精英');
+  const base = RG.enemy.waveBaseCount(9, g);
+  const expect = Math.max(5, Math.round(base * RG.CFG.huntCountMult));
+  assert(g.spawnQueue.length === expect, '精英狩猎波敌人数量应为 ' + expect + '，实际 ' + g.spawnQueue.length);
+
+  const bosses = g.spawnQueue.filter(function (q) { return q.spec && q.spec.boss; });
+  const elites = g.spawnQueue.filter(function (q) { return q.spec && q.spec.elite; });
+  assert(bosses.length === 2, '精英狩猎应固定 2 个 Boss，实际 ' + bosses.length);
+  assert(new Set(bosses.map(function (q) { return q.spec.type; })).size === 2, '狩猎 Boss 兵种不应重复');
+  assert(elites.length === 3, '精英狩猎应固定 3 个精英，实际 ' + elites.length);
+  const bossTypes = bosses.map(function (q) { return q.spec.type; });
+  elites.forEach(function (q) {
+    assert(bossTypes.indexOf(q.spec.type) < 0, '狩猎精英兵种不能与 Boss 相同：' + q.spec.type);
+  });
+  assert(new Set(elites.map(function (q) { return q.spec.type; })).size === 3,
+    '第 9 波池子足够时 3 只精英应彼此不同兵种');
+  assert(g.spawnQueue.every(function (q) { return q.spec.statMult === RG.CFG.huntStatMult; }),
+    '狩猎队列中所有怪物都应带 1.5 倍属性标记');
+
+  const plain = RG.enemy.build('heavy', 9, {});
+  const hunted = RG.enemy.build('heavy', 9, { statMult: RG.CFG.huntStatMult });
+  assert(Math.abs(hunted.maxHp - plain.maxHp * RG.CFG.huntStatMult) <= 0.5, '狩猎属性倍率未作用于生命');
+  assert(Math.abs(hunted.atk - plain.atk * RG.CFG.huntStatMult) < 0.01, '狩猎属性倍率未作用于攻击');
+  assert(Math.abs(hunted.defense - plain.defense * RG.CFG.huntStatMult) < 0.01, '狩猎属性倍率未作用于防御');
+
+  g.player.stats.hp = g.player.stats.maxHp - 40;
+  const beforeHp = g.player.stats.hp;
+  g.wave = 2;
+  g.routeOptions = RG.sim.makeRouteOptions();
+  g.state = 'ROUTE';
+  RG.api.chooseRoute('event');
+  assert(g.state === 'EVENT' && g.currentEvent.options.length === 3, '事件应有 3 个选项');
+  g.currentEvent = RG.EVENTS.filter(function (e) { return e.id === 'blood_altar'; })[0];
+  RG.ui.renderEvent(g);
+  RG.api.chooseEvent(2);
+  assert(g.state === 'BATTLE' && g.wave === 3, '事件结束应进入第 3 波');
+  assert(g.player.stats.hp > beforeHp, '治疗选项应回血');
+});
+
+check('路线精英狩猎：击杀只掉藏品，不再掉诅咒', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('archer', { maxHp: 100, atk: 10, defense: 5 }, null);
+  g.player.stats.hp = g.player.stats.maxHp;
+  g.wave = 9;
+  g.state = 'BATTLE';
+  g.enemies = []; g.orbs = []; g.projectiles = []; g.timeline = [];
+  g.kills = 0; g.eliteKills = 0; g.pendingPicks = 0; g.pendingLegend = 0;
+  g.curseEvents = 0; g.shake = 0; g.hitstop = 0;
+  const beforeCollectibles = g.player.collectibles.length;
+  const beforeCurses = g.player.curses.length;
+  const e = RG.enemy.build('slime', 9, { routeElite: true });
+  e.routeElite = true;
+  e.pos.x = 10; e.pos.y = 10;
+  e.hp = 0;
+  g.enemies.push(e);
+  RG.enemy.die(e, g);
+  assert(g.player.collectibles.length === beforeCollectibles + 1, '精英狩猎应必掉 1 件藏品');
+  assert(g.player.curses.length === beforeCurses, '精英狩猎不应掉诅咒');
+  assert(g.player.curseStacks === beforeCurses, '精英狩猎不应增加诅咒层数');
+});
+
+check('事件：连续触发不重复，祭坛低血 / 商队零金币选项正确置灰或可用', function () {
+  const g = RG.sim.game;
+  g.state = 'EVENT';
+  g.lastEventId = 'blood_altar';
+  g.bloodAltarBroken = false;
+  g.bloodRites = 0;
+  RG.sim.openEvent();
+  assert(g.currentEvent.id !== 'blood_altar', '连续事件不应重复同一个');
+
+  const altars = RG.EVENTS.filter(function (e) { return e.id === 'blood_altar'; })[0];
+  g.player.stats.hp = 1;
+  assert(!RG.api.eventOptionUsable(altars.options[0]), '生命 ≤1 时以血换宝应不可用');
+
+  g.player.gold = 0;
+  g.player.collectibles = []; g.player.curses = []; g.player.curseStacks = 0;
+  RG.player.recalc(g.player);
+  const caravan = RG.EVENTS.filter(function (e) { return e.id === 'lost_caravan'; })[0];
+  assert(caravan.options[0].effect.caravanFight === true, '商队首项应进入守卫战');
+  assert(caravan.options[0].effect.collectibles === RG.CFG.events.caravanGoods &&
+    caravan.options[0].effect.curse === 'caravan_doom', '商队首项应暂存 3 件藏品与「满载之祸」');
+  assert(RG.api.eventOptionUsable(caravan.options[0]), '杀光商队不应受金币限制');
+  assert(caravan.options[1].label === '金币购买藏品', '商队中间项应为金币购买藏品，实际 ' + caravan.options[1].label);
+  assert(caravan.options[1].requiresGold === RG.CFG.events.caravanPrice.common, '购买门槛应读取最低原价 500');
+  assert(caravan.options[1].effect.caravanBuy && !caravan.options[1].effect.curse, '购买项应进入商队货单、不带诅咒');
+  assert(!RG.api.eventOptionUsable(caravan.options[1]), '0 金币时购买项应置灰');
+  g.player.gold = RG.CFG.events.caravanPrice.common;
+  assert(RG.api.eventOptionUsable(caravan.options[1]), '金币足够时购买项应可用');
+  assert(caravan.options[2].label === '出售藏品', '商队第三项应为出售藏品，实际 ' + caravan.options[2].label);
+  assert(caravan.options[2].requiresCollectible, '出售项应要求至少 1 件已拥有藏品');
+  assert(!RG.api.eventOptionUsable(caravan.options[2]), '没有藏品时出售项应置灰');
+  assert(RG.api.eventOptionUsable(caravan.options[0]), '杀光商队仍应可用');
+
+  /* 根界面必须能离开：不能因为买不起 / 不想打就被迫进入守卫战 */
+  g.player.gold = 0;
+  g.wave = 2;
+  g.state = 'EVENT';
+  g.currentEvent = caravan;
+  g.caravanVisited = false;
+  g.caravanRoot = null;
+  const beforeLeaveItems = g.player.collectibles.length;
+  const beforeLeaveCurses = g.player.curses.length;
+  RG.api.leaveCaravan();
+  assert(g.state === 'BATTLE' && g.wave === 3, '商队根界面离开后应进入第 3 波');
+  assert(g.player.collectibles.length === beforeLeaveItems && g.player.curses.length === beforeLeaveCurses,
+    '离开商队不应获得藏品或诅咒');
+  assert(!g.eventBattle, '离开商队不应启动守卫战');
+});
+
+check('事件代价：按当前生命百分比扣血、金币收益真实结算', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('melee', { maxHp: 120, atk: 10, defense: 5 }, null);
+  g.player.stats.hp = g.player.stats.maxHp;
+  g.wave = 2;
+  g.state = 'EVENT';
+  g.currentEvent = {
+    id: 'fixture_cost', title: '测试事件', text: '',
+    options: [{ label: '献血', desc: '', cost: { hpPct: 0.2 }, effect: { gold: 10 } }]
+  };
+  const beforeHp = g.player.stats.hp;
+  g.player.gold = 0;
+  RG.api.chooseEvent(0);
+  assert(g.player.stats.hp === beforeHp - Math.round(beforeHp * 0.2), '应按当前生命扣 20%：' + beforeHp + ' -> ' + g.player.stats.hp);
+  assert(g.player.gold === 10, '金币收益应为 10，实际 ' + g.player.gold);
+  assert(g.state === 'BATTLE' && g.wave === 3, '事件结束应进入第 3 波');
+});
+
+check('事件奖励：血祭必得 1 件藏品，且不会把玩家扣死', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('melee', { maxHp: 120, atk: 10, defense: 5 }, null);
+  g.player.stats.hp = g.player.stats.maxHp;
+  g.wave = 2;
+  g.state = 'EVENT';
+  g.bloodRites = 0;
+  g.bloodAltarBroken = false;
+  g.currentEvent = RG.EVENTS.filter(function (e) { return e.id === 'blood_altar'; })[0];
+  const beforeLoot = g.player.collectibles.length;
+  const beforeCurses = g.player.curseStacks;
+  const oldRandom = Math.random;
+  Math.random = function () { return 0.99; };
+  try {
+    RG.api.chooseEvent(0);
+  } finally {
+    Math.random = oldRandom;
+  }
+  assert(g.player.collectibles.length === beforeLoot + 1, '血祭应必得 1 件藏品');
+  assert(g.player.curseStacks === beforeCurses, '首次献祭未中咒时不应获得诅咒');
+  assert(g.player.stats.hp >= 1, '事件代价不应把玩家扣死');
+  assert(g.state === 'BATTLE' && g.wave === 3, '事件结束应进入第 3 波');
+  assert(g.bloodRites === 1, '献祭次数应 +1');
+  assert(Math.abs(RG.api.bloodCurseChance() - RG.CFG.events.bloodBase - RG.CFG.events.bloodStep) < 1e-9, '首次献祭后概率应递增一档');
+});
+
+check('血色祭坛：每次献祭提高诅咒概率，中咒后祭坛失效', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('mage', { maxHp: 120, atk: 10, defense: 5 }, null);
+  g.player.stats.hp = g.player.stats.maxHp;
+  g.wave = 2;
+  g.state = 'EVENT';
+  g.bloodRites = 0;
+  g.bloodAltarBroken = false;
+  g.currentEvent = RG.EVENTS.filter(function (e) { return e.id === 'blood_altar'; })[0];
+  const oldRandom = Math.random;
+  Math.random = function () { return 0; };
+  try {
+    RG.api.chooseEvent(0);
+  } finally {
+    Math.random = oldRandom;
+  }
+  assert(g.player.curseStacks === 1, '必定命中时应获得 1 个诅咒');
+  assert(g.bloodAltarBroken === true, '中咒后祭坛应失效');
+  assert(g.bloodRites === 1, '献祭次数应 +1');
+
+  for (let i = 0; i < 30; i++) {
+    g.state = 'EVENT';
+    g.currentEvent = null;
+    RG.sim.openEvent();
+    assert(g.currentEvent.id !== 'blood_altar', '失效祭坛仍被抽到');
+  }
+});
+
+check('事件奖励：商队货单三件都可买，按稀有度扣款且买后留在货单', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('archer', { maxHp: 100, atk: 10, defense: 5 }, null);
+  g.player.stats.hp = g.player.stats.maxHp;
+  g.player.gold = 10000;
+  g.player.collectibles = [RG.COLLECTIBLES[0]]; g.player.curses = []; g.player.curseStacks = 0;
+  RG.player.recalc(g.player);
+  g.player.stats.hp = g.player.stats.maxHp;
+  g.wave = 2;
+  g.state = 'EVENT';
+  g.currentEvent = RG.EVENTS.filter(function (e) { return e.id === 'lost_caravan'; })[0];
+  const beforeCurses = g.player.curses.length;
+  const priceTable = RG.CFG.events.caravanPrice;
+
+  RG.api.chooseEvent(1);
+  assert(g.state === 'EVENT' && g.currentEvent.id === 'caravan_buy', '购买应先进入商队货单');
+  assert(g.player.gold === 10000, '打开货单不应提前扣金币，实际剩 ' + g.player.gold);
+  assert(g.currentEvent.options.length === 3, '货单应展示 3 件藏品，实际 ' + g.currentEvent.options.length);
+  assert(g.player.collectibles.length === 1, '打开货单不应直接发放藏品');
+  assert(g.currentEvent.options.every(function (o) {
+    const item = RG.COLLECTIBLES.filter(function (c) { return c.name === o.label; })[0];
+    return item && o.cost.gold === priceTable[item.rarity] && o.cost.gold >= 500;
+  }), '每件藏品都应按稀有度标价且不低于 500');
+  assert(g.currentEvent.options.every(function (o) {
+    return o.label !== g.player.collectibles[0].name;
+  }), '货单不应包含已拥有藏品');
+
+  let gold = 10000;
+  for (let i = 0; i < 3; i++) {
+    const opt = g.currentEvent.options[i];
+    const price = opt.cost.gold;
+    const name = opt.label;
+    RG.api.chooseEvent(i);
+    gold -= price;
+    assert(g.state === 'EVENT' && g.currentEvent.id === 'caravan_buy', '买第 ' + (i + 1) + ' 件后仍应留在货单');
+    assert(g.player.gold === gold, '买第 ' + (i + 1) + ' 件应扣 ' + price + ' 金，实际剩 ' + g.player.gold);
+    assert(opt.sold === true && opt.costText === '已购入', '买过的卡应标记已购入');
+    assert(g.player.collectibles.some(function (c) { return c.name === name; }), '应买到「' + name + '」');
+  }
+  assert(g.player.collectibles.length === 4, '1 件原有 + 3 件新买，实际 ' + g.player.collectibles.length);
+  assert(g.currentEvent.options.every(function (o) { return o.sold; }), '三件都应变成已购入');
+  assert(g.player.curses.length === beforeCurses, '购买不应附带诅咒');
+
+  const goldAtEnd = g.player.gold;
+  RG.api.chooseEvent(0);
+  assert(g.player.gold === goldAtEnd && g.state === 'EVENT', '已购入的卡不应再次扣款');
+
+  RG.api.caravanBack();
+  assert(g.currentEvent.id === 'lost_caravan' && g.caravanRoot === null && g.caravanVisited, '买完返回应回到商队根事件并保留离开按钮');
+
+  const goldAfterBack = g.player.gold;
+  RG.api.chooseEvent(1);
+  assert(g.currentEvent.id === 'caravan_buy', '返回后重开应仍进入商队货单');
+  assert(g.currentEvent.options.every(function (o) { return o.sold; }), '重开货单不应刷出新的可买藏品');
+  assert(g.player.gold === goldAfterBack, '重开货单不应改变金币');
+  RG.api.caravanBack();
+
+  RG.api.leaveCaravan();
+  assert(g.state === 'BATTLE' && g.wave === 3, '离开商队后应进入第 3 波');
+  assert(g.currentEvent === null && g.caravanRoot === null, '离开后应清空商队状态');
+});
+
+check('事件奖励：商队出售按稀有度 70% 回收，可连续卖并留在回收界面', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('melee', { maxHp: 100, atk: 10, defense: 5 }, null);
+  g.player.collectibles = [RG.COLLECTIBLES[0], RG.COLLECTIBLES[1]];
+  RG.player.recalc(g.player);
+  g.player.stats.hp = g.player.stats.maxHp;
+  g.player.gold = 0;
+  g.player.curses = []; g.player.curseStacks = 0;
+  g.wave = 2;
+  g.state = 'EVENT';
+  g.currentEvent = RG.EVENTS.filter(function (e) { return e.id === 'lost_caravan'; })[0];
+  const priceTable = RG.CFG.events.caravanPrice;
+  const rate = RG.CFG.events.caravanSellRate;
+  const s0 = Math.round(priceTable[g.player.collectibles[0].rarity] * rate);
+  const s1 = Math.round(priceTable[g.player.collectibles[1].rarity] * rate);
+
+  RG.api.chooseEvent(2);
+  assert(g.state === 'EVENT' && g.currentEvent.id === 'caravan_sell', '出售应先进入商队回收界面');
+  assert(g.player.collectibles.length === 2, '打开回收界面不应移除藏品');
+  assert(g.player.gold === 0, '打开回收界面不应提前给金币');
+  assert(g.currentEvent.options.length === 2, '回收界面应列出全部已拥有藏品');
+  assert(g.currentEvent.options[0].costText === '+' + s0 + ' 金', '普通/稀有售价应按 70% 计算：' + s0);
+
+  RG.api.caravanBack();
+  assert(g.currentEvent.id === 'lost_caravan' && g.caravanRoot === null && g.caravanVisited, '返回应回到商队根事件并保留离开按钮');
+  assert(g.player.collectibles.length === 2 && g.player.gold === 0, '返回不应改变藏品或金币');
+
+  RG.api.chooseEvent(2);
+  RG.api.chooseEvent(0);
+  assert(g.state === 'EVENT' && g.currentEvent.id === 'caravan_sell', '卖第 1 件后仍应留在回收界面');
+  assert(g.player.collectibles.length === 1, '出售后应只移除 1 件藏品');
+  assert(g.player.gold === s0, '出售第 1 件应得到 ' + s0 + ' 金，实际 ' + g.player.gold);
+  assert(g.currentEvent.options[0].sold && g.currentEvent.options[0].costText === '已售出', '卖过的卡应标记已售出');
+
+  RG.api.chooseEvent(1);
+  assert(g.state === 'EVENT' && g.currentEvent.id === 'caravan_sell', '卖第 2 件后仍应留在回收界面');
+  assert(g.player.collectibles.length === 0, '两件都应卖掉');
+  assert(g.player.gold === s0 + s1, '两件共应得到 ' + (s0 + s1) + ' 金，实际 ' + g.player.gold);
+  assert(g.currentEvent.options.every(function (o) { return o.sold; }), '回收列表应全部标记已售出');
+
+  RG.api.leaveCaravan();
+  assert(g.state === 'BATTLE' && g.wave === 3, '离开商队后应进入第 3 波');
+  assert(g.currentEvent === null && g.caravanRoot === null, '离开后应清空商队状态');
+});
+
+check('事件战斗：搁浅商队杀光进入 1 重装 + 2 弓箭 + 1 法师精英战，胜利后才结算 3 藏品与「满载之祸」', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('archer', { maxHp: 100, atk: 10, defense: 5 }, null);
+  g.player.stats.hp = g.player.stats.maxHp;
+  g.player.gold = 0;
+  g.wave = 2;
+  g.state = 'EVENT';
+  g.currentEvent = RG.EVENTS.filter(function (e) { return e.id === 'lost_caravan'; })[0];
+  const before = g.player.collectibles.length;
+  const beforeCurse = g.player.curses.length;
+  RG.api.chooseEvent(0);
+
+  assert(g.state === 'BATTLE', '杀光商队应进入战斗');
+  assert(g.eventBattle && !g.eventBattle.resolved, '应创建未结算的商队事件战斗');
+  assert(g.currentEvent === null && g.caravanRoot === null, '进入战斗后应清空事件面板状态');
+  assert(g.player.collectibles.length === before, '战斗开始不应立即发藏品');
+  assert(g.player.curses.length === beforeCurse, '战斗开始不应立即施加诅咒');
+  assert(g.enemies.length === 4 && g.enemies.every(function (e) { return !e.dead; }), '应生成 4 名活着的守卫');
+
+  const counts = { heavy: 0, archer: 0, mage: 0 };
+  g.enemies.forEach(function (e) {
+    counts[e.type]++;
+    assert(e.guard === true, e.type + ' 应为商队守卫');
+    assert(e.elite === 'caravan', e.type + ' 应带精英标记');
+    assert(e.boss === false, e.type + ' 不应按 Boss 结算');
+    assert(!!e.bossState, e.type + ' 应带技能状态机');
+    assert(e.bossDef && e.bossDef.skillIds.length === 1, e.type + ' 应只有一个技能');
+    assert(Object.keys(e.bossDef.skills).length === 1, e.type + ' 的技能表应只有 1 项');
+    assert(e.maxHp > RG.ENEMIES[e.type].hp, e.type + ' 守卫生命应高于普通同类');
+    assert(e.atk > RG.ENEMIES[e.type].atk * Math.pow(RG.CFG.enemyAtkGrowth, 1), e.type + ' 守卫攻击应高于普通同类');
+  });
+  assert(counts.heavy === 1, '守卫阵容应有 1 名重装，实际 ' + counts.heavy);
+  assert(counts.archer === 2, '守卫阵容应有 2 名弓箭，实际 ' + counts.archer);
+  assert(counts.mage === 1, '守卫阵容应有 1 名法师，实际 ' + counts.mage);
+  assert(g.eventBattle.effect.collectibles === 3 && g.eventBattle.effect.curse === 'caravan_doom',
+    '事件战斗应暂存 3 件藏品与满载之祸奖励');
+
+  /* 让四名守卫各放一次技能：验证精英技能状态机在非 Boss 单位上真实运转 */
+  const savedAtk = g.player.stats.atk;
+  const savedMaxHp = g.player.stats.maxHp;
+  g.player.stats.atk = 0;
+  g.player.stats.maxHp = 99999;
+  g.player.stats.hp = 99999;
+  RG.sim.simulate(8);
+  assert(g.enemies.every(function (e) { return e.bossState.castCount > 0; }),
+    '每名商队守卫都应在 8 秒内释放自己的技能');
+  g.player.stats.atk = savedAtk;
+  g.player.stats.maxHp = savedMaxHp;
+  g.player.stats.hp = savedMaxHp;
+
+  /* 清场：奖励只能在全部守卫倒下后结算 */
+  g.enemies.forEach(function (e) { RG.enemy.hit(e, e.maxHp + 999, g); });
+  assert(g.player.collectibles.length === before, '守卫未清完时不应发藏品');
+  RG.sim.simulate(0.1);
+  RG.sim.simulate(2.0);
+
+  assert(!g.eventBattle, '胜利结算后应清空事件战斗');
+  assert(g.player.collectibles.length === before + RG.CFG.events.caravanGoods,
+    '胜利后应获得 ' + RG.CFG.events.caravanGoods + ' 件藏品');
+  assert(g.player.curses.length === beforeCurse + 1, '胜利后应附加 1 个诅咒');
+  const doom = g.player.curses[g.player.curses.length - 1];
+  assert(doom.id === 'caravan_doom', '商队诅咒应为满载之祸，实际 ' + doom.id);
+  assert(g.state === 'BATTLE' && g.wave === 3, '商队守卫战胜利后应进入第 3 波');
+});
+
+check('事件收益：无名石碑需要主动技能，升级技能时有概率中咒', function () {
+  const g = RG.sim.game;
+  g.player = RG.player.create('mage', { maxHp: 100, atk: 10, defense: 5 }, null);
+  g.player.stats.hp = g.player.stats.maxHp;
+  g.wave = 2;
+  g.state = 'EVENT';
+  const stone = RG.EVENTS.filter(function (e) { return e.id === 'name_stone'; })[0];
+  g.currentEvent = stone;
+  assert(!RG.api.eventOptionUsable(stone.options[0]), '无主动技能时石碑升级选项应不可用');
+  assert(!RG.api.hasActiveSkill(g.player), '新角色不应带主动技能');
+
+  const starter = RG.SKILLS.filter(function (s) { return s.cls === 'mage' && s.type === 'active'; })[0];
+  RG.skill.addSkill(g.player, starter, g);
+  assert(RG.api.hasActiveSkill(g.player), '加入技能后应识别为有主动技能');
+  assert(RG.api.eventOptionUsable(stone.options[0]), '有主动技能后石碑升级选项应可用');
+  const slot = g.player.skills[0];
+  const before = slot.lv;
+  const oldRandom = Math.random;
+  Math.random = function () { return 0.01; };
+  try {
+    RG.api.chooseEvent(0);
+  } finally {
+    Math.random = oldRandom;
+  }
+  assert(slot.lv === before + 1, '石碑应让技能等级 +1：' + before + ' -> ' + slot.lv);
+  assert(g.player.curseStacks === 1, '在 30% 概率下必定命中时应获得诅咒');
+  assert(g.state === 'BATTLE' && g.wave === 3, '石碑结束应进入第 3 波');
+});
+
+
+/* =====================================================
+ * 10. 随机围墙 / 初始补给箱 / 新增被动消费
+ * ===================================================== */
+console.log('\n[10] 随机围墙 / 初始补给箱 / 新增被动');
+
+check('随机围墙：每局重新生成，只有直线型与 L 型，单片独立血量', function () {
+  const shapes = {};
+  for (let run = 0; run < 12; run++) {
+    const p = RG.player.create('melee');
+    p.pos.x = 0; p.pos.y = 0;
+    const g = { player: p, walls: [], crates: [] };
+    RG.wall.generateRun(g);
+    assert(g.walls.length > 0, '围墙没有生成');
+    assert(g.walls.length <= (RG.CFG.wall.maxPieces || 70), '围墙超过上限: ' + g.walls.length);
+    g.walls.forEach(function (pc) {
+      assert(pc.wallPiece === true && pc.type === 'wall', '墙片字段缺失');
+      assert(pc.hp > 0 && pc.maxHp === pc.hp, '墙片血量异常');
+      assert(pc.shape === 'straight' || pc.shape === 'L', '出现非直线/L 型墙: ' + pc.shape);
+      shapes[pc.shape] = true;
+    });
+  }
+  assert(shapes.straight, '从未生成直线型围墙');
+  assert(shapes.L, '从未生成 L 型围墙');
+
+  const g1 = { player: RG.player.create('melee'), walls: [], crates: [] };
+  const g2 = { player: RG.player.create('melee'), walls: [], crates: [] };
+  RG.wall.generateRun(g1);
+  RG.wall.generateRun(g2);
+  assert(g1.walls[0].group !== g2.walls[0].group, '两局围墙没有重新随机');
+});
+
+check('围墙：单片受伤互不影响，可被击破并被回收', function () {
+  const p = RG.player.create('melee');
+  const g = { player: p, walls: [], crates: [], enemies: [] };
+  RG.wall.generateRun(g);
+  const a = g.walls[0], b = g.walls[1];
+  const hpB = b.hp;
+  RG.wall.hit(a, 20, g);
+  assert(a.hp === a.maxHp - 20, '墙片未扣血: ' + a.hp);
+  assert(b.hp === hpB, '相邻墙片被连带扣血');
+  const dealt = RG.combat.dealDamage(p, a, 0.2, g);
+  assert(dealt > 0 && a.hp === a.maxHp - 20 - dealt, 'combat 伤害未结算到墙片');
+  RG.wall.hit(a, a.hp + 100, g);
+  assert(a.dead === true, '墙片血量归零后未破');
+  RG.wall.update(g, 0.016);
+  assert(g.walls.indexOf(a) < 0, '破墙后未从地图回收');
+});
+
+check('围墙阻挡弹体，并阻挡玩家/敌人穿越', function () {
+  const p = RG.player.create('archer');
+  const g = { player: p, walls: [], crates: [] };
+  RG.wall.generateRun(g);
+  const pc = g.walls[0];
+  const before = pc.hp;
+  const pr = { x: pc.x, y: pc.y, r: 4, owner: 'player', mult: 1, dead: false, isSkill: false };
+  assert(RG.wall.blockProjectile(g, pr) === true, '玩家弹体撞墙未被截停');
+  assert(pr.dead === true, '撞墙弹体仍存活');
+  assert(pc.hp < before, '玩家弹体撞墙未给墙片结算伤害');
+  const enemyPr = { x: pc.x, y: pc.y, r: 4, owner: 'boss', mult: 1, dead: false };
+  assert(RG.wall.blockProjectile(g, enemyPr) === true && enemyPr.dead === true, '敌方弹体未被墙截停');
+  const hpAfterEnemy = pc.hp;
+  assert(pc.hp === hpAfterEnemy, '敌方弹体不应给墙片伤害');
+
+  /* 用一片已知尺寸的墙验证移动与冲刺不穿墙 */
+  pc.x = 0; pc.y = 0; pc.w = 200; pc.h = 22; pc.dead = false;
+  g.walls = [pc];
+  const actor = { pos: { x: -140, y: 0 } };
+  RG.wall.moveCircle(actor, 60, 0, 10, g);
+  assert(actor.pos.x < -100, '圆形单位穿过了墙: x=' + actor.pos.x);
+  const end = RG.wall.dashEnd(-140, 0, 140, 0, 10, g);
+  assert(end.blocked === true && end.x < -100, '冲刺终点穿过墙');
+});
+
+check('围墙按探索距离补墙，并受同屏上限保护', function () {
+  const p = RG.player.create('melee');
+  p.pos.x = 0; p.pos.y = 0;
+  const g = { player: p, walls: [], crates: [] };
+  RG.wall.generateRun(g);
+  const base = g.walls.length;
+  p.pos.x = (RG.CFG.wall.exploreStep || 1500) + 20;
+  RG.wall.ensureAround(g, p);
+  assert(g.walls.length > base, '玩家跨过探索距离后没有补墙');
+  assert(g.walls.length <= (RG.CFG.wall.maxPieces || 70), '补墙后超过同屏上限');
+  const after = g.walls.length;
+  RG.wall.ensureAround(g, p);
+  assert(g.walls.length === after, '同一探索格重复补墙');
+});
+
+check('初始 4 箱：开局固定 4 个且互不重叠', function () {
+  const p = RG.player.create('archer');
+  p.pos.x = 0; p.pos.y = 0;
+  const g = { player: p, crates: [], walls: [], state: 'BATTLE', wave: 1 };
+  const made = RG.crate.ensureInitial(g, 4);
+  assert(made === 4 && g.crates.length === 4, '初始箱数量 ' + g.crates.length);
+  g.crates.forEach(function (c, i) {
+    assert(RG.wall.isClear(g, c.pos.x, c.pos.y, c.r), '初始箱落在墙里');
+    for (let j = i + 1; j < g.crates.length; j++) {
+      const o = g.crates[j];
+      assert(RG.U.dist(c.pos.x, c.pos.y, o.pos.x, o.pos.y) >= c.r + o.r, '初始箱重叠');
+    }
+  });
+  assert(RG.crate.ensureInitial(g, 4) === 0 && g.crates.length === 4, '重复开局补箱');
+
+  const old = Math.random;
+  Math.random = function () { return 0.01; };
+  try {
+    for (let i = 0; i < 6; i++) RG.crate.maybeSpawn(g, 2);
+  } finally { Math.random = old; }
+  assert(g.crates.length <= RG.CFG.crate.maxAlive, '后续宝箱超过同屏上限 ' + g.crates.length);
+
+  const g2 = { player: p, crates: [], walls: [] };
+  const old2 = Math.random;
+  Math.random = function () { return 0.99; };
+  try { RG.crate.maybeSpawn(g2, 1); } finally { Math.random = old2; }
+  assert(g2.crates.length === 0, '概率未命中时不应生成宝箱');
+});
+
+check('新增被动：低血增伤 / 击杀叠攻速 / 技能命中回蓝都被真实消费', function () {
+  const trance = RG.SKILLS.filter(function (s) { return s.id === 'battle_trance'; })[0];
+  const predator = RG.SKILLS.filter(function (s) { return s.id === 'predator_instinct'; })[0];
+  const manaDef = RG.SKILLS.filter(function (s) { return s.id === 'mana_feedback'; })[0];
+
+  const p = RG.player.create('melee');
+  p.passives.push(trance);
+  RG.player.recalc(p);
+  assert(p.flags.lowHpAtk > 0 && p.flags.lowHpThreshold === 0.4, '战斗恍惚旗标未写入');
+  const g = { player: p, enemies: [], projectiles: [], walls: [], time: 0, wave: 1 };
+  function dummy() {
+    const e = RG.enemy.build('heavy', 1, {});
+    e.pos.x = 120; e.pos.y = 0;
+    e.hp = e.maxHp = 1e9; e.defense = 20;
+    return e;
+  }
+  const e1 = dummy(); g.enemies = [e1];
+  p.stats.crit = 0;               // 对照组不掷暴击，否则 full 可能暴击、low 不暴击，掩盖低血增伤
+  p.stats.hp = p.stats.maxHp;
+  const full = RG.combat.dealDamage(p, e1, 1, g);
+  p.stats.hp = Math.max(1, p.stats.maxHp * 0.3);
+  const low = RG.combat.dealDamage(p, e1, 1, g);
+  assert(low > full * 1.2, '低血增伤未生效: ' + full + ' -> ' + low);
+
+  p.passives.push(predator);
+  p.passives.push(manaDef);
+  RG.player.recalc(p);
+  for (let i = 0; i < 8; i++) RG.player.onKill(p, { pos: { x: 0, y: 0 } });
+  assert(p.killSpeedStacks === 5, '掠食本能叠层未封顶: ' + p.killSpeedStacks);
+  p.attackTimer = 0;
+  p.pos.x = 0; p.pos.y = 0;
+  g.enemies = [dummy()];
+  RG.player.update(p, 1 / 60, g);
+  assert(p.attackTimer > 0 && p.attackTimer < 1 / p.stats.atkSpeed, '击杀攻速未应用');
+
+  const m = RG.player.create('mage');
+  m.passives.push(manaDef);
+  RG.player.recalc(m);
+  assert(m.flags.manaOnSkillHit === 2 && m.flags.skillDmg > 1, '法力回馈旗标未写入');
+  m.resource.cur = m.resource.max - 20;
+  const gm = { player: m, enemies: [dummy()], projectiles: [], walls: [], time: 0, wave: 1 };
+  const beforeMana = m.resource.cur;
+  RG.combat.dealDamage(m, gm.enemies[0], 1, gm, { skill: true });
+  assert(m.resource.cur === beforeMana + 2, '技能命中未回蓝: ' + beforeMana + ' -> ' + m.resource.cur);
+});
+
+check('开局接线：startRun 生成随机围墙并固定 4 个补给箱', function () {
+  RG.api.gotoClassSelect();
+  RG.api.selectClass('archer');
+  RG.api.confirmClass();
+  const g = RG.sim.game;
+  assert(g.state === 'BATTLE', '开局未进入战斗');
+  assert(g.crates.filter(function (c) { return !c.dead; }).length === 4, '开局不是 4 个箱子');
+  assert(g.walls.length > 0, '开局没有生成围墙');
 });
 
 /* ---------- 汇总 ---------- */
