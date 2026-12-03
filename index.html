@@ -63,6 +63,10 @@
           </svg>
           <span id="curse-num">×0</span>
         </div>
+        <div id="suppress-badge" class="suppress-badge">
+          <span class="suppress-glyph">压</span>
+          <span id="suppress-num">5.0s</span>
+        </div>
       </div>
 
       <div id="skill-bar" class="skill-bar"></div>
@@ -71,32 +75,66 @@
 
   <!-- ===== 主菜单 ===== -->
   <section id="screen-menu" class="screen is-open">
-    <div class="menu-inner">
-      <p class="kicker">单机 · 单局制 · 无限波次</p>
-      <h1 class="title">随机肉鸽</h1>
-      <p class="subtitle">随机 roll 属性开局，升级三选一构筑，在诅咒的风险下注里挑战更高波次。</p>
-      <div class="difficulty-picker" aria-label="难度">
-        <span class="difficulty-label">难度</span>
-        <div id="difficulty-grid" class="difficulty-grid"></div>
+    <div class="menu-layout">
+      <div class="menu-inner">
+        <p class="kicker">单机 · 单局制 · 无限波次</p>
+        <h1 class="title">随机肉鸽</h1>
+        <p class="subtitle">随机 roll 属性开局，升级三选一构筑，在诅咒的风险下注里挑战更高波次。</p>
+        <div class="difficulty-picker" aria-label="难度">
+          <span class="difficulty-label">难度</span>
+          <div id="difficulty-grid" class="difficulty-grid"></div>
+        </div>
+        <div class="menu-actions">
+          <button id="btn-start" class="btn btn-primary">开始</button>
+          <button id="btn-preview" class="btn btn-ghost" type="button">技能预览</button>
+          <button id="btn-meta" class="btn btn-ghost" type="button">命运殿堂</button>
+          <button id="btn-pip-menu" class="btn btn-ghost" type="button">小窗模式</button>
+          <button id="btn-reset-record" class="btn btn-ghost">清空战绩</button>
+        </div>
+        <div class="menu-foot">
+          <p id="record-line" class="record"></p>
+          <ul class="keys">
+            <li><kbd>W A S D</kbd><span>移动</span></li>
+            <li><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd><span>技能</span></li>
+            <li><kbd>Esc</kbd><span>暂停</span></li>
+            <li class="keys-note">自动攻击最近敌人 · 你只需走位与放技能</li>
+          </ul>
+        </div>
       </div>
-      <div class="menu-actions">
-        <button id="btn-start" class="btn btn-primary">开始</button>
-        <button id="btn-meta" class="btn btn-ghost" type="button">命运殿堂</button>
-        <button id="btn-pip-menu" class="btn btn-ghost" type="button">小窗模式</button>
-        <button id="btn-reset-record" class="btn btn-ghost">清空战绩</button>
-      </div>
-      <div class="menu-foot">
-        <p id="record-line" class="record"></p>
-        <ul class="keys">
-          <li><kbd>W A S D</kbd><span>移动</span></li>
-          <li><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd><span>技能</span></li>
-          <li><kbd>Esc</kbd><span>暂停</span></li>
-          <li class="keys-note">自动攻击最近敌人 · 你只需走位与放技能</li>
-        </ul>
-      </div>
+
+      <!-- 右上角图鉴预览：首屏即可看到解锁进度与禁用位 -->
+      <aside id="codex-preview" class="codex-preview" aria-label="藏品与诅咒图鉴预览">
+        <button id="btn-codex-open" class="codex-preview-head" type="button">
+          <span class="codex-kicker">图鉴预览</span>
+          <span id="codex-progress" class="codex-progress">藏品 0 / 48 · 诅咒 0 / 23</span>
+          <span class="codex-open-hint">管理 →</span>
+        </button>
+        <div id="codex-preview-grid" class="codex-preview-grid"></div>
+        <p id="codex-ban-summary" class="codex-ban-summary">禁用 0 / 3 · 0 / 3</p>
+      </aside>
     </div>
   </section>
 
+  <!-- ===== 角色技能预览（首页训练场） ===== -->
+  <section id="screen-preview" class="screen screen-preview" aria-label="角色技能预览">
+    <div class="preview-topbar">
+      <button id="btn-preview-close" class="btn btn-ghost preview-back" type="button">← 首页</button>
+      <div class="preview-heading">
+        <span class="preview-kicker">TRAINING GROUND</span>
+        <strong>角色技能预览</strong>
+        <span id="preview-count" class="preview-count">史莱姆 4 / 4</span>
+      </div>
+      <div id="preview-tabs" class="preview-tabs"></div>
+    </div>
+    <div class="preview-dock">
+      <div class="preview-statline">
+        <span id="preview-stat"></span>
+        <span class="preview-help">WASD 移动 · 点击主动技能立即施放 · Esc 返回</span>
+      </div>
+      <p id="preview-detail" class="preview-detail"></p>
+      <div id="preview-skills" class="preview-skills"></div>
+    </div>
+  </section>
   <!-- ===== 选职业 ===== -->
   <section id="screen-class" class="screen">
     <div class="panel-shell">
@@ -123,6 +161,27 @@
       <div id="meta-grid" class="meta-grid"></div>
       <footer class="panel-actions">
         <button id="btn-meta-close" class="btn btn-primary">返回主菜单</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- ===== 藏品 / 诅咒图鉴 ===== -->
+  <section id="screen-codex" class="screen">
+    <div class="panel-shell is-wide codex-shell">
+      <header class="panel-head codex-head">
+        <div>
+          <h2>藏品与诅咒图鉴</h2>
+          <p>首次获得即解锁。已解锁条目可查看参数，并设为本局禁用；藏品与诅咒各最多禁用 3 个。</p>
+        </div>
+        <span id="codex-title-count" class="codex-title-count"></span>
+      </header>
+      <div class="codex-toolbar">
+        <div id="codex-tabs" class="codex-tabs"></div>
+        <p id="codex-ban-line" class="codex-ban-line"></p>
+      </div>
+      <div id="codex-grid" class="codex-grid"></div>
+      <footer class="panel-actions">
+        <button id="btn-codex-close" class="btn btn-primary" type="button">返回主菜单</button>
       </footer>
     </div>
   </section>
@@ -160,7 +219,7 @@
   <section id="screen-route" class="screen">
     <div class="panel-shell is-wide route-shell">
       <header class="panel-head">
-        <h2>第 <span id="route-wave">1</span> 波已清除</h2>
+        <h2><span id="route-prefix">第 </span><span id="route-wave">1</span><span id="route-suffix"> 波已清除</span></h2>
         <p id="route-note">选择下一站</p>
       </header>
       <div id="route-grid" class="route-grid"></div>
@@ -253,6 +312,9 @@
   <div id="toast-stack" class="toast-stack"></div>
   <div id="tip" class="tip"></div>
 
+  <!-- 语言切换（常驻右上角，中 / 英；按钮文字不参与 DOM 翻译） -->
+  <button id="btn-lang" class="lang-toggle" type="button" data-i18n-skip="1" title="切换到英文" aria-label="切换到英文">EN</button>
+
   <!-- 音效开关（常驻右上角） -->
   <button id="btn-sound" class="sound-toggle" type="button" aria-pressed="false" title="音效开关">
     <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -273,6 +335,7 @@
 </div>
 
 <script src="src/config.js"></script>
+<script src="src/i18n.js"></script>
 <script src="src/utils.js"></script>
 <script src="src/save.js"></script>
 <script src="src/audio.js"></script>
@@ -285,6 +348,7 @@
 <script src="src/reward.js"></script>
 <script src="src/ui.js"></script>
 <script src="src/pip.js"></script>
+<script src="src/effects.js"></script>
 <script src="src/main.js"></script>
 </body>
 </html>

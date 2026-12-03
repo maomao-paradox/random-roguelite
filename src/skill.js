@@ -213,7 +213,7 @@ RG.skill = (function () {
     }
     if (p.trail.length > 16) p.trail.splice(0, p.trail.length - 16);
     lineDamage(p, game, sx, sy, ex, ey, def.width || 90, w.mult || def.mult, dir, def.knock || 45,
-      { skill: true, skillPower: w.power || 1, color: RG.PAL.rage });
+      { skill: true, skillPower: w.power || 1, element: w.element || RG.elementOfSkill(def), color: RG.PAL.rage });
     p.pos.x = ex;
     p.pos.y = ey;
     RG.audio.play('bash');
@@ -300,7 +300,9 @@ RG.skill = (function () {
           c.cd = c.tick || c.def.tick || 0.8;
           RG.fx.bolt(c.x, c.y, t.pos.x, t.pos.y, RG.PAL.rage, 0.16);
           RG.fx.burst(t.pos.x, t.pos.y, RG.PAL.rage, 5, 18);
-          RG.combat.dealDamage(p, t, c.def.mult, game, { skill: true, skillPower: c.power || 1, color: RG.PAL.rage });
+          RG.combat.dealDamage(p, t, c.def.mult, game, {
+            skill: true, skillPower: c.power || 1, element: c.element || RG.elementOfSkill(c.def), color: RG.PAL.rage
+          });
           RG.audio.play('hit');
         }
       }
@@ -328,7 +330,7 @@ RG.skill = (function () {
             RG.audio.play('bash');
             RG.fx.ring(z.x, z.y, z.radius, RG.PAL.combo);
             RG.fx.text(z.x, z.y - 14, '陷阱触发', RG.PAL.combo, 14, true);
-            areaDamage(p, game, z.x, z.y, z.radius, z.mult, { skill: true, skillPower: z.power });
+            areaDamage(p, game, z.x, z.y, z.radius, z.mult, { skill: true, skillPower: z.power, element: z.element || 'physical' });
             game.enemies.forEach(function (e) {
               if (!e.dead && U.dist(z.x, z.y, e.pos.x, e.pos.y) <= z.radius + e.r) {
                 RG.enemy.applySlow(e, z.slow || 0.4, 2.5);
@@ -339,10 +341,11 @@ RG.skill = (function () {
       } else if (z.kind === 'singularity') {
         z.age += dt;
         if (z.age < (z.pullDur || 1) && z.pull) {
+          const pullR = z.pullRadius || z.radius;
           game.enemies.forEach(function (e) {
             if (e.dead) return;
             const d = U.dist(z.x, z.y, e.pos.x, e.pos.y);
-            if (d > 8 && d <= z.radius + e.r) {
+            if (d > 8 && d <= pullR + e.r) {
               const pull = Math.min(d - 4, 170 * dt);
               e.pos.x += (z.x - e.pos.x) / d * pull;
               e.pos.y += (z.y - e.pos.y) / d * pull;
@@ -355,8 +358,35 @@ RG.skill = (function () {
           z.detonated = true;
           RG.fx.ring(z.x, z.y, z.radius, RG.PAL.epic);
           RG.fx.burst(z.x, z.y, RG.PAL.epic, 20, z.radius * 0.5);
-          areaDamage(p, game, z.x, z.y, z.radius, z.mult, { skill: true, skillPower: z.power, color: RG.PAL.epic });
+          areaDamage(p, game, z.x, z.y, z.radius, z.mult, { skill: true, skillPower: z.power, element: z.element || 'physical', color: RG.PAL.epic });
           game.shake = Math.max(game.shake, 8);
+        }
+      } else if (z.kind === 'meteor') {
+        /* 落点预警结束后才结算：给敌人和玩家留出走位窗口 */
+        z.age += dt;
+        if (!z.detonated && z.age >= (z.delay || 0.75)) {
+          z.detonated = true;
+          RG.audio.play('explode');
+          RG.fx.ring(z.x, z.y, z.radius, RG.PAL.rage);
+          RG.fx.ring(z.x, z.y, z.radius * 0.55, RG.PAL.gold);
+          RG.fx.burst(z.x, z.y, RG.PAL.rage, 16, z.radius * 0.45);
+          areaDamage(p, game, z.x, z.y, z.radius, z.mult, { skill: true, skillPower: z.power, element: z.element || 'physical', color: RG.PAL.rage });
+          game.shake = Math.max(game.shake, 12);
+        }
+        /* 命中后保留 0.4 秒余波；伤害已结算，不会重复命中 */
+        if (z.detonated && z.age >= (z.delay || 0.75) + (z.impactDur || 0.4)) z.dead = true;
+      } else if (z.kind === 'rain') {
+        /* 预警结束后按间隔落下多波箭雨；升级的额外波次在这里兑现 */
+        z.age += dt;
+        while (!z.dead && z.index < z.points.length &&
+               z.age >= (z.delay || 0.6) + z.index * (z.interval || 0.2)) {
+          const pt = z.points[z.index];
+          RG.fx.burst(z.x + pt.ox, z.y + pt.oy, RG.PAL.combo, 4, 16);
+          RG.audio.play('hit');
+          areaDamage(p, game, z.x + pt.ox, z.y + pt.oy, z.radius * (pt.rScale || 1),
+            z.mult * (pt.mScale || 1), { skill: true, skillPower: z.power, element: z.element || 'physical', color: RG.PAL.combo });
+          z.index++;
+          if (z.index >= z.points.length) z.dead = true;
         }
       }
       if (z.dur <= 0) z.dead = true;
@@ -409,6 +439,7 @@ RG.skill = (function () {
     s.timer = s.cdMax;
     /* 本次施放的单体技能倍率：同步伤害直接读取，弹体/前摇/彗星各自带走自己的倍率 */
     p._skillPower = pwr;
+    p._skillElement = RG.elementOfSkill(def);
 
     switch (def.id) {
       case 'whirlwind': {
@@ -594,17 +625,23 @@ RG.skill = (function () {
         const cy = rainHere ? rainHere.pos.y : p.pos.y + Math.sin(dir) * 200;
         const radius = (def.radius || 140) * growthRange(s);
         const pulses = 1 + growthHits(s);
-        RG.fx.ring(cx, cy, radius, RG.PAL.combo);
-        for (let i = 0; i < 4; i++) {
-          RG.fx.burst(cx + U.randFloat(-radius * 0.6, radius * 0.6), cy + U.randFloat(-radius * 0.6, radius * 0.6),
-            RG.PAL.combo, 3, 16);
-        }
+        const points = [];
         for (let i = 0; i < pulses; i++) {
-          const ox = i === 0 ? 0 : U.randFloat(-radius * 0.5, radius * 0.5);
-          const oy = i === 0 ? 0 : U.randFloat(-radius * 0.5, radius * 0.5);
-          areaDamage(p, game, cx + ox, cy + oy, radius * (i === 0 ? 1 : 0.65),
-            def.mult * (i === 0 ? 1 : 0.7), { skill: true, color: RG.PAL.combo });
+          points.push({
+            ox: i === 0 ? 0 : U.randFloat(-radius * 0.5, radius * 0.5),
+            oy: i === 0 ? 0 : U.randFloat(-radius * 0.5, radius * 0.5),
+            rScale: i === 0 ? 1 : 0.65,
+            mScale: i === 0 ? 1 : 0.7
+          });
         }
+        const delay = def.delay || 0.6;
+        game.skillZones = game.skillZones || [];
+        game.skillZones.push({
+          kind: 'rain', x: cx, y: cy, radius: radius, points: points,
+          delay: delay, interval: def.rainInterval || 0.2, index: 0, age: 0,
+          dur: 10, mult: def.mult, power: pwr, element: RG.elementOfSkill(def), dead: false
+        });
+        RG.fx.text(cx, cy - radius * 0.65, '箭雨来袭 ' + delay + 's', RG.PAL.combo, 14, true);
         break;
       }
       case 'hunter_mark': {
@@ -648,12 +685,14 @@ RG.skill = (function () {
         const mx = stoneHere ? stoneHere.pos.x : p.pos.x + Math.cos(dir) * 200;
         const my = stoneHere ? stoneHere.pos.y : p.pos.y + Math.sin(dir) * 200;
         const mRadius = (def.radius || 150) * growthRange(s);
-        RG.audio.play('explode');
-        RG.fx.ring(mx, my, mRadius, RG.PAL.rage);
-        RG.fx.ring(mx, my, mRadius * 0.55, RG.PAL.gold);
-        RG.fx.burst(mx, my, RG.PAL.rage, 16, mRadius * 0.45);
-        areaDamage(p, game, mx, my, mRadius, def.mult, { skill: true, color: RG.PAL.rage });
-        game.shake = Math.max(game.shake, 12);
+        const delay = def.delay || 0.75;
+        game.skillZones = game.skillZones || [];
+        game.skillZones.push({
+          kind: 'meteor', x: mx, y: my, radius: mRadius, mult: def.mult, power: pwr,
+          delay: delay, age: 0, dur: 10, dead: false, detonated: false, seed: U.randFloat(0, 1000), impactDur: 0.4, element: RG.elementOfSkill(def)
+        });
+        RG.audio.play('lock');
+        RG.fx.text(mx, my - mRadius * 0.55, '陨石来袭 ' + delay + 's', RG.PAL.rage, 14, true);
         break;
       }
       case 'mana_shield': {
@@ -668,14 +707,20 @@ RG.skill = (function () {
         RG.audio.play('cry');
         p.windup = {
           timer: def.windup || 0.5, total: def.windup || 0.5, dir: dir, def: def,
-          mult: def.mult, power: pwr, dash: (def.dash || 260) * dashScale(lv) * growthRange(s)
+          mult: def.mult, power: pwr, dash: (def.dash || 260) * dashScale(lv) * growthRange(s),
+          element: RG.elementOfSkill(def)
         };
         RG.fx.text(p.pos.x, p.pos.y - 46, '蓄力…', RG.PAL.rage, 15, true);
         break;
       }
       case 'homing_arrow': {
         RG.audio.play('bow');
-        RG.proj.spawnHomingArrow(p, game, dir, def.mult, { hits: (def.hits || 5) + growthHits(s) });
+        RG.proj.spawnHuntingArrow(p, game, dir, def.mult, {
+          hits: (def.hits || 5) + growthHits(s),
+          range: Math.max(120, (p.stats.range || 520) * growthRange(s)),
+          element: RG.elementOfSkill(def),
+          skillPower: pwr
+        });
         break;
       }
       case 'comet': {
@@ -683,7 +728,8 @@ RG.skill = (function () {
         const tick = (def.tick || 0.8) * (1 - Math.min(0.4, 0.03 * (lv - 1)));
         p.comet = {
           timer: (def.dur || 10) * growthDur(s), angle: U.randFloat(0, Math.PI * 2), cd: 0.2,
-          x: p.pos.x, y: p.pos.y, def: def, power: pwr, tick: tick, radius: (def.radius || 260) * growthRange(s)
+          x: p.pos.x, y: p.pos.y, def: def, power: pwr, tick: tick, radius: (def.radius || 260) * growthRange(s),
+          element: RG.elementOfSkill(def)
         };
         RG.fx.ring(p.pos.x, p.pos.y, 68, RG.PAL.rage);
         RG.fx.text(p.pos.x, p.pos.y - 46, '彗星环绕 ' + Math.round((def.dur || 10) * growthDur(s)) + 's', RG.PAL.rage, 15, true);
@@ -785,7 +831,7 @@ RG.skill = (function () {
         game.skillZones.push({
           kind: 'trap', x: tx, y: ty, radius: (def.trapRadius || 90) * growthRange(s),
           arm: 0.45, dur: (def.trapDur || 6) * growthDur(s), mult: def.mult,
-          slow: def.slow || 0.4, power: pwr, dead: false, triggered: false
+          slow: def.slow || 0.4, power: pwr, element: RG.elementOfSkill(def), dead: false, triggered: false
         });
         RG.fx.ring(tx, ty, 18, RG.PAL.combo);
         RG.fx.text(tx, ty - 12, '布置陷阱', RG.PAL.combo, 13, true);
@@ -836,8 +882,8 @@ RG.skill = (function () {
         game.skillZones = game.skillZones || [];
         game.skillZones.push({
           kind: 'singularity', x: sx, y: sy, radius: (def.radius || 140) * growthRange(s),
-          age: 0, dur: 2.2, pullDur: def.pullDur || 1.0, mult: def.mult,
-          power: pwr, pull: true, dead: false, detonated: false
+          pullRadius: (def.pullRadius || def.radius || 140) * growthRange(s), age: 0, dur: 2.2, pullDur: def.pullDur || 1.0, mult: def.mult,
+          power: pwr, pull: true, element: RG.elementOfSkill(def), dead: false, detonated: false
         });
         RG.fx.ring(sx, sy, 24, RG.PAL.epic);
         RG.fx.text(sx, sy - 12, '奇点牵引', RG.PAL.epic, 14, true);
@@ -847,6 +893,7 @@ RG.skill = (function () {
         break;
     }
     p._skillPower = 1;
+    p._skillElement = 'physical';
     return true;
   }
 

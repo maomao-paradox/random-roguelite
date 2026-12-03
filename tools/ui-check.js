@@ -1,4 +1,4 @@
-/* =========================================================
+﻿/* =========================================================
  * tools/ui-check.js — 界面层运行时校验（不开浏览器）
  * 用带事件派发的迷你 DOM 走一遍真实启动流程与各弹窗渲染，
  * 捕捉 null 引用、字段缺失一类只在 DOM 环境里才会暴露的错误。
@@ -10,8 +10,8 @@ const vm = require('vm');
 
 const ROOT = path.join(__dirname, '..');
 const FILES = [
-  'src/config.js', 'src/utils.js', 'src/save.js', 'src/audio.js', 'src/player.js', 'src/enemy.js',
-  'src/crate.js', 'src/projectile.js', 'src/skill.js', 'src/reward.js', 'src/ui.js', 'src/pip.js', 'src/main.js'
+  'src/config.js', 'src/i18n.js', 'src/utils.js', 'src/save.js', 'src/audio.js', 'src/player.js', 'src/enemy.js',
+  'src/crate.js', 'src/wall.js', 'src/projectile.js', 'src/skill.js', 'src/reward.js', 'src/ui.js', 'src/pip.js', 'src/effects.js', 'src/main.js'
 ];
 
 /* ---------------- 迷你 DOM ---------------- */
@@ -192,7 +192,97 @@ check('首页四档难度：普通默认高亮，可切换并回写 game', funct
   assert(RG.game.difficultyId === 'normal', '切回普通失败，当前 ' + RG.game.difficultyId);
 });
 
-console.log('\n[UI-2] 选职业');
+console.log('\n[UI-1.5] 图鉴预览与禁用');
+check('主菜单右上角：藏品 / 诅咒各 6 格，未解锁为黑 ?', function () {
+  const grid = nodes['codex-preview-grid'];
+  assert(grid && grid.children.length === 2, '预览行数 ' + (grid ? grid.children.length : 'null'));
+  const colStrip = grid.children[0].children[1];
+  const curStrip = grid.children[1].children[1];
+  assert(colStrip.children.length === 6, '藏品预览格数 ' + colStrip.children.length);
+  assert(curStrip.children.length === 6, '诅咒预览格数 ' + curStrip.children.length);
+  assert(colStrip.children[0].textContent === '?', '未解锁藏品应显示 ?');
+  assert(colStrip.children[0]._class.has('is-locked'), '未解锁藏品缺 is-locked');
+  assert(nodes['codex-progress'].textContent.indexOf('藏品 0 / 56') >= 0, '进度文案 ' + nodes['codex-progress'].textContent);
+  assert(nodes['codex-ban-summary'].textContent === '禁用 0 / 3 · 0 / 3', '禁用摘要 ' + nodes['codex-ban-summary'].textContent);
+});
+
+check('图鉴面板：锁定卡片无参数 / 无禁用按钮，标签页可切换', function () {
+  nodes['btn-codex-open'].click();
+  assert(RG.game.state === 'CODEX', '打开图鉴后状态 ' + RG.game.state);
+  assert(nodes['screen-codex']._class.has('is-open'), '图鉴面板未打开');
+  const grid = nodes['codex-grid'];
+  assert(grid.children.length === RG.COLLECTIBLES.length, '藏品卡片数 ' + grid.children.length);
+  const locked = grid.children[0];
+  assert(locked._class.has('is-locked'), '首张应为锁定卡');
+  assert(locked.children[0].textContent === '?', '锁定卡图标 ' + locked.children[0].textContent);
+  assert(!findNode(locked, 'codex-lines'), '锁定卡不应展示参数');
+  assert(!findNode(locked, 'codex-ban-btn'), '锁定卡不应有禁用按钮');
+  nodes['codex-tabs'].children[1].click();
+  assert(grid.children.length === RG.CURSES.length, '诅咒卡片数 ' + grid.children.length);
+  assert(nodes['codex-tabs'].children[1]._class.has('is-on'), '诅咒标签页未高亮');
+  nodes['btn-codex-close'].click();
+  assert(RG.game.state === 'MENU', '关闭图鉴后状态 ' + RG.game.state);
+});
+
+check('已解锁卡片可查看参数并禁用 / 取消禁用', function () {
+  RG.Save.unlockItem('collectible', 'vamp_fang');
+  RG.ui.renderCodexPreview();
+  nodes['btn-codex-open'].click();
+  const grid = nodes['codex-grid'];
+  assert(grid.children[0].dataset.id === 'vamp_fang', '已解锁藏品未排到首位');
+  assert(findNode(grid.children[0], 'codex-lines'), '已解锁卡片缺参数');
+  const ban = findNode(grid.children[0], 'codex-ban-btn');
+  assert(ban && ban.textContent === '禁用', '禁用按钮缺失');
+  ban.click();
+  assert(RG.Save.isBanned('collectible', 'vamp_fang'), '点击后未写入禁用');
+  assert(nodes['codex-ban-line'].textContent.indexOf('禁用藏品 1 / 3') >= 0, '禁用计数未更新');
+  const again = findNode(grid.children[0], 'codex-ban-btn');
+  assert(again && again.textContent === '取消禁用', '按钮未切换为取消禁用');
+  again.click();
+  assert(!RG.Save.isBanned('collectible', 'vamp_fang'), '取消禁用未生效');
+  nodes['btn-codex-close'].click();
+  sandbox.localStorage.removeItem(RG.Save.KEY);
+  RG.ui.renderMenu();
+});
+
+console.log('\n[UI-1.6] 首页角色技能预览');
+check('点击技能预览：三职业标签 / 4 只史莱姆 / 主动立即施放 / 返回首页', function () {
+  nodes['btn-preview'].click();
+  const g = RG.game;
+  assert(g.state === 'PREVIEW', '打开预览后状态 ' + g.state);
+  assert(nodes['screen-preview']._class.has('is-open'), '预览屏未打开');
+  assert(!nodes['screen-menu']._class.has('is-open'), '主菜单未隐藏');
+  assert(nodes['preview-tabs'].children.length === 3, '职业标签数 ' + nodes['preview-tabs'].children.length);
+  assert(nodes['preview-tabs'].children[0]._class.has('is-on'), '默认职业标签未高亮');
+  const skillCount = RG.SKILLS.filter(function (s) { return s.cls === 'melee'; }).length;
+  assert(nodes['preview-skills'].children.length === skillCount, '战士技能卡 ' + nodes['preview-skills'].children.length);
+  assert(nodes['preview-stat'].textContent.indexOf('第 1 波') >= 0 &&
+    nodes['preview-stat'].textContent.indexOf('HP 30') >= 0 &&
+    nodes['preview-stat'].textContent.indexOf('ATK 5') >= 0, '数值行 ' + nodes['preview-stat'].textContent);
+  assert(nodes['preview-count'].textContent === '史莱姆 4 / 4', '计数行 ' + nodes['preview-count'].textContent);
+  assert(g.enemies.length === 4, '预览敌人 ' + g.enemies.length);
+
+  nodes['preview-tabs'].children[1].click();
+  assert(g.preview.classId === 'archer', '未切到游侠预览');
+  assert(g.enemies.length === 4, '切职业后敌人 ' + g.enemies.length);
+  assert(nodes['preview-tabs'].children[1]._class.has('is-on'), '游侠标签未高亮');
+  const archerCount = RG.SKILLS.filter(function (s) { return s.cls === 'archer'; }).length;
+  assert(nodes['preview-skills'].children.length === archerCount, '游侠技能卡 ' + nodes['preview-skills'].children.length);
+
+  g.projectiles.length = 0;
+  const multi = nodes['preview-skills'].children.filter(function (c) { return c.dataset.skill === 'multi_shot'; })[0];
+  assert(multi, '游侠预览缺少多重射击卡');
+  multi.click();
+  assert(g.projectiles.length > 0, '点击主动技能后没有生成弹体');
+  assert(g.preview.selectedSkill === 'multi_shot', '点击后没有选中技能');
+  assert(nodes['preview-detail'].textContent.indexOf('多重射击') >= 0, '详情行 ' + nodes['preview-detail'].textContent);
+
+  nodes['btn-preview-close'].click();
+  assert(g.state === 'MENU', '关闭预览后状态 ' + g.state);
+  assert(nodes['screen-menu']._class.has('is-open'), '关闭后主菜单未恢复');
+  assert(!nodes['screen-preview']._class.has('is-open'), '关闭后预览屏仍打开');
+  assert(g.player === null && g.enemies.length === 0, '关闭后没有释放预览实体');
+});console.log('\n[UI-2] 选职业');
 check('点击开始 → 三张职业卡渲染', function () {
   nodes['btn-start'].click();
   assert(RG.game.state === 'CLASS_SELECT', '状态 ' + RG.game.state);
@@ -380,7 +470,7 @@ check('带实体的完整一帧渲染', function () {
   g.player.guardTimer = 6;
   g.player.guardPct = 0.4;
   g.projectiles.push({ kind: 'arrow', x: 40, y: -30, dir: 0.6, life: 1, r: 4, trail: [], owner: 'player', color: '#FACC15', len: 22, hit: [], splash: 85 });
-  /* 本轮新技能：冲撞前摇走廊 / 环绕彗星 / 追踪箭 */
+  /* 本轮新技能：冲撞前摇走廊 / 环绕彗星 / 追猎箭 */
   g.player.windup = { timer: 0.28, total: 0.5, dir: 0.4, def: RG.SKILLS.filter(function (s) { return s.id === 'bull_charge'; })[0] };
   g.player.comet = { timer: 5, angle: 1.1, cd: 0.4, x: 62, y: 24, def: RG.SKILLS.filter(function (s) { return s.id === 'comet'; })[0] };
   g.projectiles.push({ kind: 'arrow', x: 120, y: 40, dir: 1.2, life: 2, r: 4, trail: [], owner: 'player', color: '#FACC15', len: 24, hit: ['en0'], homing: true, maxHits: 5, speed: 640 });
@@ -447,12 +537,20 @@ check('暂停后展示属性 / 技能 / 收藏品 / 诅咒', function () {
 
   /* 技能：主动槽 + 被动，meta 里带 CD 与资源消耗 */
   assert(nodes['pause-skills'].children.length >= 1, '技能行缺失');
+  assert(nodes['pause-skills'].children.every(function (row) {
+    return !!row.style.getPropertyValue('--r');
+  }), '技能行缺稀有度边框色');
   const skillText = [];
   walk(nodes['pause-skills'], function (n) { if (n._text) skillText.push(n._text); });
   assert(skillText.some(function (t) { return t.indexOf('CD ') >= 0; }), '技能行缺 CD 信息');
 
   /* 收藏品 3 个、诅咒合并成 2 个 chip */
   assert(nodes['pause-collects'].children.length === 3, '收藏品 chip ' + nodes['pause-collects'].children.length);
+  assert(nodes['pause-collects'].children.every(function (chip) {
+    return !!chip.style.getPropertyValue('--r');
+  }), '收藏品 chip 缺稀有度边框色');
+  assert(nodes['pause-collects'].children[0].style.getPropertyValue('--r') ===
+    RG.RARITY[RG.COLLECTIBLES[0].rarity].color, '收藏品边框色与稀有度不一致');
   assert(nodes['pause-curses'].children.length === 2, '诅咒 chip 未合并: ' + nodes['pause-curses'].children.length);
   assert(nodes['pause-curse-count'].textContent.indexOf('3') >= 0, '诅咒层数文案 ' + nodes['pause-curse-count'].textContent);
   assert(nodes['pause-collect-count'].textContent.indexOf('3') >= 0, '收藏品计数 ' + nodes['pause-collect-count'].textContent);
@@ -476,8 +574,8 @@ check('悬停技能 / 收藏品 / 诅咒显示细节 tooltip', function () {
     nodes['pause-curses'].children[0].dispatch('mouseenter', { clientX: 240, clientY: 300 });
     const t2 = tipText();
     assert(t2.indexOf(RG.CURSES[0].name) >= 0, '诅咒 tooltip 标题不对: ' + (t2[0] || ''));
-    assert(t2.some(function (t) { return t.indexOf('最大生命 -25%') >= 0; }), '诅咒负面行缺失');
-    assert(t2.some(function (t) { return t.indexOf('攻击力 +20%') >= 0; }), '诅咒正面行缺失');
+    assert(t2.some(function (t) { return t.indexOf('最大生命 25%') >= 0; }), '诅咒负面行缺失');
+    assert(!t2.some(function (t) { return t.indexOf('攻击力 +20%') >= 0; }), 'v50 诅咒卡仍显示正面诱饵');
 
     /* v1.1：被动不再固定占第一行，技能列表从主动技能开始 */
     nodes['pause-skills'].children[0].dispatch('mouseenter', { clientX: 240, clientY: 300 });

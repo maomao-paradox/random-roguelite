@@ -22,9 +22,12 @@ RG.CFG = {
   waveCountCap: 48,       // 普通难度数量上限；各难度另有 countCap
   defenseK: 50,           // 减伤系数 K
   rarityWeights: { common: 60, rare: 28, epic: 10, legend: 2 },
+  legendUnlockWave: 15,    // 所有传说藏品在第 15 波前权重为 0；第 15 波起进入池子
   boostDry: 0.5,          // boost = 1 + 0.5*dryStreak
   boostCurse: 0.08,       //            + 0.08*curseStacks
   curseThresholds: [3, 5, 7],
+  /* 对局特性「诅咒侵蚀」：每层诅咒使受到伤害 +2%、生命回复效果 -2% */
+  curseBurden: { damageTakenPerStack: 0.02, healingPerStack: 0.02 },
   rerolls: 3,
   skipGold: 30,
   shopInterval: 3,
@@ -59,7 +62,14 @@ RG.CFG = {
   goldPerKill: [2, 5],
   orbAttract: 180,
   hitStop: 0.04,
-  caps: { atkSpeed: 3, crit: 1, dodge: 0.6, moveSpeed: 400, lifesteal: 1, cdr: 0.6, regenPct: 0.02, drainPct: 0.01 },
+  lifestealFactor: 0.5, // 吸血只按“实际伤害 × 0.5 × 吸血属性”回复
+  caps: { atkSpeed: 3, crit: 1, dodge: 0.6, moveSpeed: 400, moveSpeedMult: 1.30, atkPct: 1.0, maxHpPct: 0.8, lifesteal: 1, cdr: 0.6, regenPct: 0.02, drainPct: 0.01 },
+  /* 属性池的波次缩放：只放大固定值，不放大百分比；移速固定值始终不放大。 */
+  attrScaling: {
+    atkHpPerWave: 0.06, atkHpCap: 2.2,
+    slowPerWave: 0.03, slowCap: 1.6,
+    lateFromWave: 10, lateWeightPerWave: 0.04, lateWeightCap: 1.6
+  },
   playerRadius: 14,
   comboDecay: 2,
   critComboFull: 20,
@@ -151,12 +161,41 @@ RG.RARITY = {
 };
 RG.RARITY_ORDER = ['common', 'rare', 'epic', 'legend'];
 
+/* ---------- 4.5 元素体系 ----------
+ * 物理是中性伤害；火 / 冰 / 雷 / 毒参与克制与异常。
+ * 敌人只登记一个弱点与一个抗性，命中弱点 x1.25，命中抗性 x0.75，其余 x1。
+ * 元素状态：灼烧（火持续伤害）/ 霜缓（冰减速）/ 感电（雷易伤）/ 中毒（毒持续伤害）。 */
+RG.ELEMENTS = {
+  physical: { id: 'physical', name: '物理', icon: '刃', color: '#E5E7EB', neutral: true },
+  fire: { id: 'fire', name: '火', icon: '火', color: '#F97316', status: '灼烧' },
+  frost: { id: 'frost', name: '冰', icon: '冰', color: '#7DD3FC', status: '霜缓' },
+  lightning: { id: 'lightning', name: '雷', icon: '雷', color: '#FACC15', status: '感电' },
+  poison: { id: 'poison', name: '毒', icon: '毒', color: '#22C55E', status: '中毒' }
+};
+RG.ELEMENT_ORDER = ['fire', 'frost', 'lightning', 'poison'];
+RG.ELEMENT_RULES = {
+  weakness: 1.25,
+  resist: 0.75,
+  status: {
+    fire: { burnPct: 0.30, burnDur: 3 },
+    frost: { slowPct: 0.30, slowDur: 2 },
+    lightning: { shockPct: 0.15, shockDur: 3 },
+    poison: { poisonPct: 0.08, poisonDur: 5 }
+  }
+};
+RG.elementMultiplier = function (target, element) {
+  if (!target || !element || element === 'physical') return 1;
+  if (target.weak === element) return RG.ELEMENT_RULES.weakness;
+  if (target.resist === element) return RG.ELEMENT_RULES.resist;
+  return 1;
+};
+
 /* ---------- 4. 职业模版（第 4 节） ---------- */
 RG.CLASSES = {
   melee: {
     id: 'melee', name: '近战', role: '战士', color: RG.PAL.rage,
     hp: [90, 130], atk: [10, 15], defense: [6, 10],
-    atkSpeed: 1.0, range: 78, moveSpeed: 170, crit: 0.05, critDmg: 1.5,
+    atkSpeed: 1.0, range: 78, moveSpeed: 135, crit: 0.05, critDmg: 1.5,
     resource: { type: 'rage', name: '怒气', max: 100, color: RG.PAL.rage },
     desc: '扇形 90° 挥砍，命中积攒怒气；怒气过半时攻击附带范围溅射。',
     tag: '前排 · 爆发 · 溅射'
@@ -164,7 +203,7 @@ RG.CLASSES = {
   archer: {
     id: 'archer', name: '弓箭', role: '游侠', color: RG.PAL.combo,
     hp: [70, 95], atk: [9, 14], defense: [3, 6],
-    atkSpeed: 1.6, range: 520, moveSpeed: 200, crit: 0.10, critDmg: 1.5,
+    atkSpeed: 1.6, range: 520, moveSpeed: 158, crit: 0.10, critDmg: 1.5,
     resource: { type: 'combo', name: '连击', max: 20, color: RG.PAL.combo },
     desc: '高速直线箭矢，连击层数提升暴击；满层触发必暴击并清空。',
     tag: '远程 · 高频 · 暴击'
@@ -172,7 +211,7 @@ RG.CLASSES = {
   mage: {
     id: 'mage', name: '法师', role: '术士', color: RG.PAL.mana,
     hp: [55, 80], atk: [14, 20], defense: [2, 5],
-    atkSpeed: 0.7, range: 440, moveSpeed: 175, crit: 0.05, critDmg: 1.5,
+    atkSpeed: 0.7, range: 440, moveSpeed: 139, crit: 0.05, critDmg: 1.5,
     resource: { type: 'mana', name: '法力', max: 100, color: RG.PAL.mana },
     desc: '弹体命中后小范围爆炸；法力低于 20 时技能伤害下降 30%。',
     tag: '远程 · 技能 · 控场'
@@ -203,10 +242,10 @@ RG.ATTR_UPGRADES = (function () {
     { key: 'skillLv_add', name: '技能精研', icon: '研', unit: 'flat', tag: '技能成长' }
   ];
   const values = {
-    common: { maxHp_add: 9, atk_add: 2, defense_add: 1, crit_add: 0.03, atkSpeed_add: 0.08, regen_add: 0.5, moveSpeed_add: 8, cdr_add: 0.04, skillLv_add: 1 },
-    rare: { maxHp_add: 15, atk_add: 4, defense_add: 2, crit_add: 0.06, atkSpeed_add: 0.15, regen_add: 1.0, moveSpeed_add: 14, cdr_add: 0.07, skillLv_add: 2 },
-    epic: { maxHp_add: 24, atk_add: 7, defense_add: 4, crit_add: 0.10, atkSpeed_add: 0.24, regen_add: 1.6, moveSpeed_add: 22, cdr_add: 0.11, skillLv_add: 3 },
-    legend: { maxHp_add: 36, atk_add: 11, defense_add: 7, crit_add: 0.15, atkSpeed_add: 0.34, regen_add: 2.4, moveSpeed_add: 32, cdr_add: 0.16, skillLv_add: 4 }
+    common: { maxHp_add: 9, atk_add: 2, defense_add: 1, crit_add: 0.03, atkSpeed_add: 0.08, regen_add: 0.5, moveSpeed_add: 3, cdr_add: 0.04, skillLv_add: 1 },
+    rare: { maxHp_add: 15, atk_add: 4, defense_add: 2, crit_add: 0.06, atkSpeed_add: 0.15, regen_add: 1.0, moveSpeed_add: 5, cdr_add: 0.07, skillLv_add: 2 },
+    epic: { maxHp_add: 24, atk_add: 7, defense_add: 4, crit_add: 0.10, atkSpeed_add: 0.24, regen_add: 1.6, moveSpeed_add: 8, cdr_add: 0.11, skillLv_add: 3 },
+    legend: { maxHp_add: 36, atk_add: 11, defense_add: 7, crit_add: 0.15, atkSpeed_add: 0.34, regen_add: 2.4, moveSpeed_add: 12, cdr_add: 0.16, skillLv_add: 4 }
   };
   const out = [];
   Object.keys(values).forEach(function (rar) {
@@ -221,7 +260,31 @@ RG.ATTR_UPGRADES = (function () {
   return out;
 })();
 
-/* ---------- 6. 技能表（第 10 节） ---------- */
+/* 第 10 波后加入的百分比属性卡：只覆盖攻击与最大生命，
+   百分比在 player.js 中进入加法桶并走软上限，避免与藏品 / 被动连乘失控。 */
+RG.ATTR_LATE_UPGRADES = (function () {
+  const rows = [
+    { key: 'atkPct_add', name: '破军之势', icon: '势', unit: 'pct', tag: '输出成长' },
+    { key: 'maxHpPct_add', name: '巨人之躯', icon: '躯', unit: 'pct', tag: '生存成长' }
+  ];
+  const values = {
+    common: { atkPct_add: 0.05, maxHpPct_add: 0.04 },
+    rare: { atkPct_add: 0.08, maxHpPct_add: 0.06 },
+    epic: { atkPct_add: 0.12, maxHpPct_add: 0.09 },
+    legend: { atkPct_add: 0.16, maxHpPct_add: 0.12 }
+  };
+  const out = [];
+  Object.keys(values).forEach(function (rar) {
+    rows.forEach(function (r) {
+      out.push({
+        id: 'attr_' + r.key + '_' + rar, type: 'attr', name: r.name, icon: r.icon,
+        rarity: rar, effects: (function () { const o = {}; o[r.key] = values[rar][r.key]; return o; })(),
+        tag: r.tag, unit: r.unit, late: true, minWave: RG.CFG.attrScaling.lateFromWave
+      });
+    });
+  });
+  return out;
+})();
 /* 每职业 9 个主动 + 2 个被动；开局不自带任何主动技能，只保留普通攻击 */
 RG.SKILLS = [
   /* 近战：群伤 / 控制 / 投掷 / 自伤爆发 / 生存被动 */
@@ -267,9 +330,9 @@ RG.SKILLS = [
   { id: 'pierce_arrow', name: '穿透箭', icon: '贯', cls: 'archer', type: 'active', rarity: 'common', cost: 3, cd: 3, mult: 1.5, pierce: true, desc: '射出穿透所有敌人的箭，150% 伤害', tag: '弓箭 · 直线' },
   { id: 'roll', name: '翻滚', icon: '滚', cls: 'archer', type: 'active', rarity: 'epic', cost: 3, cd: 5, dash: 200, iframe: 0.5, desc: '向移动方向冲刺 200px，0.5 秒无敌', tag: '弓箭 · 位移' },
   { id: 'explosive_arrow', name: '爆裂箭', icon: '爆', cls: 'archer', type: 'active', rarity: 'epic', cost: 6, cd: 6, mult: 1.5, splash: 85, desc: '命中后爆炸，150% 伤害并溅射 85px', tag: '弓箭 · 范围' },
-  { id: 'arrow_rain', name: '箭雨', icon: '雨', cls: 'archer', type: 'active', rarity: 'rare', cost: 7, cd: 9, mult: 1.3, radius: 140, desc: '在最近敌人头顶倾泻箭雨，140px 内 130% 伤害', tag: '弓箭 · 清场' },
+  { id: 'arrow_rain', name: '箭雨', icon: '雨', cls: 'archer', type: 'active', rarity: 'rare', cost: 7, cd: 9, mult: 1.3, radius: 140, delay: 0.6, rainInterval: 0.2, desc: '在最近敌人头顶预警 0.6 秒后倾泻箭雨，140px 内 130% 伤害', tag: '弓箭 · 清场' },
   { id: 'hunter_mark', name: '猎手印记', icon: '印', cls: 'archer', type: 'active', rarity: 'rare', cost: 4, cd: 10, mult: 0, mark: 0.25, markDur: 6, desc: '标记最近敌人 6 秒，其受到伤害 +25%', tag: '弓箭 · 易伤' },
-  { id: 'homing_arrow', name: '追猎箭', icon: '追', cls: 'archer', type: 'active', rarity: 'epic', cost: 6, cd: 9, mult: 0.9, hits: 5, desc: '射出一支自动追踪的箭，依次命中最多 5 名不同敌人，每次 90% 伤害', tag: '弓箭 · 追踪' },
+  { id: 'homing_arrow', name: '追猎箭', icon: '追', cls: 'archer', type: 'active', rarity: 'epic', cost: 6, cd: 9, mult: 0.9, hits: 5, desc: '射出一支高速追猎箭，首次从玩家攻击范围内选最近目标；命中后以命中目标为圆心、玩家攻击范围为半径继续选最近目标，连续命中至多 5 名不同敌人，每次 90% 伤害；升级可增加命中数与攻击范围', tag: '弓箭 · 自动追猎' },
   { id: 'eagle_eye', name: '鹰眼', icon: '鹰', cls: 'archer', type: 'passive', rarity: 'common', effects: { crit_add: 0.1, range_mult: 1.2 }, desc: '暴击率 +10%，射程 ×1.2', tag: '弓箭 · 精准' },
   { id: 'wind_step', name: '疾风步', icon: '风', cls: 'archer', type: 'passive', rarity: 'rare', effects: { moveSpeed_mult: 1.12, atkSpeed_add: 0.1 }, desc: '移速 ×1.12，攻速 +0.1', tag: '游侠 · 机动' },
   { id: 'double_shot', name: '双箭齐发', icon: '双', cls: 'archer', type: 'passive', rarity: 'rare', effects: { doubleShot: 0.25 }, desc: '普通攻击有 25% 概率额外射出一支同方向箭，第二支独立暴击', tag: '弓箭 · 连射' },
@@ -296,7 +359,7 @@ RG.SKILLS = [
 
   {
     id: 'predator_instinct', name: '掠食本能', icon: '掠', cls: 'archer', type: 'passive', rarity: 'rare',
-    effects: { killAtkSpeed: 0.05, killAtkSpeedDur: 4, killStackMax: 5 },
+    effects: { killAtkSpeed: 0.05, killAtkDuration: 4, killStackMax: 5 },
     desc: '每次击杀后攻速 +5%，持续 4 秒，最多叠加 5 层',
     tag: '弓箭 · 连杀'
   },
@@ -305,7 +368,7 @@ RG.SKILLS = [
   { id: 'frost_nova', name: '冰霜新星', icon: '冰', cls: 'mage', type: 'active', rarity: 'common', cost: 25, cd: 6, mult: 1.2, slow: 0.5, slowDur: 2, radius: 150, desc: '周围 150px 内敌人 120% 伤害并减速 50% 持续 2 秒', tag: '法师 · 控场' },
   { id: 'blink', name: '闪现', icon: '闪', cls: 'mage', type: 'active', rarity: 'epic', cost: 20, cd: 4, dash: 180, iframe: 1.0, desc: '瞬移 180px，并获得 1 秒无敌', tag: '法师 · 位移' },
   { id: 'chain_lightning', name: '连锁闪电', icon: '雷', cls: 'mage', type: 'active', rarity: 'epic', cost: 40, cd: 8, mult: 1.6, chains: 4, range: 300, desc: '闪电在最多 4 个敌人间跳跃，每跳递减 20%', tag: '法师 · 连锁' },
-  { id: 'meteor', name: '陨石术', icon: '陨', cls: 'mage', type: 'active', rarity: 'epic', cost: 55, cd: 12, mult: 2.4, radius: 150, desc: '陨石砸向最近敌人，150px 内 240% 伤害', tag: '法师 · 爆发' },
+  { id: 'meteor', name: '陨石术', icon: '陨', cls: 'mage', type: 'active', rarity: 'epic', cost: 55, cd: 12, mult: 2.4, radius: 150, delay: 0.75, desc: '在最近敌人头顶预警 0.75 秒后陨石砸落，150px 内 240% 伤害', tag: '法师 · 爆发' },
   { id: 'mana_shield', name: '法力护盾', icon: '护', cls: 'mage', type: 'active', rarity: 'rare', cost: 35, cd: 10, mult: 0, guard: { pct: 0.4, dur: 6 }, desc: '展开护盾，6 秒内受到的伤害 -40%', tag: '法师 · 生存' },
   { id: 'comet', name: '环绕彗星', icon: '彗', cls: 'mage', type: 'active', rarity: 'epic', cost: 45, cd: 14, mult: 0.8, dur: 10, tick: 0.8, radius: 260, desc: '召唤彗星环绕自身 10 秒，每 0.8 秒自动轰击 260px 内最近敌人（80% 伤害）', tag: '法师 · 召唤' },
   { id: 'wave_bolt', name: '波动魔弹', icon: '波', cls: 'mage', type: 'active', rarity: 'rare', cost: 25, cd: 6, mult: 1.6, count: 1, pierce: 2, desc: '射出一枚沿正弦曲线飞行的奥术弹，可穿透 2 个目标', tag: '法师 · 曲线弹道' },
@@ -329,8 +392,8 @@ RG.SKILLS = [
 
   {
     id: 'arcane_singularity', name: '奥术奇点', icon: '奇', cls: 'mage', type: 'active', rarity: 'legend',
-    cost: 60, cd: 18, mult: 2.2, radius: 140, pull: true, pullDur: 1.0,
-    desc: '消耗 60 法力，在目标位置生成奇点，1 秒内将 140px 内敌人吸向中心，随后造成 220% 伤害',
+    cost: 60, cd: 18, mult: 2.2, radius: 140, pullRadius: 620, pull: true, pullDur: 1.0,
+    desc: '消耗 60 法力，在目标位置生成奇点，1 秒内将 620px 内所有敌人吸向中心（数量不限），随后对 140px 内造成 220% 伤害',
     tag: '法师 · 聚怪爆发'
   },
 
@@ -344,6 +407,17 @@ RG.SKILLS = [
 
 /* 技能额外成长：每升 1 级随机选一个可用维度 +1，单项最多 5 级。
  * count=数量 / range=范围 / duration=时长 / hits=命中次数（连锁、追踪、脉冲） */
+RG.SKILL_ELEMENTS = {
+  fireball: 'fire', meteor: 'fire', comet: 'fire', explosive_arrow: 'fire',
+  frost_nova: 'frost', time_freeze: 'frost',
+  chain_lightning: 'lightning', storm_volley: 'lightning',
+  poison_arrow: 'poison', trap_shot: 'poison'
+};
+RG.elementOfSkill = function (def) {
+  if (!def) return 'physical';
+  return (def.element || RG.SKILL_ELEMENTS[def.id] || 'physical');
+};
+
 RG.SKILL_GROWTH = {
   whirlwind: ['range'],
   shield_bash: ['range'],
@@ -371,11 +445,11 @@ RG.SKILL_GROWTH = {
 };
 RG.GROWTH_LABEL = { count: '数量', range: '范围', duration: '时长', hits: '命中次数' };
 RG.GROWTH_MAX = 5;
-/* ---------- 7. 收藏品表（第 8 节，25 件） ---------- */
+/* ---------- 7. 收藏品表（第 8 节，56 件；v50 起全部为纯增益，另含故事藏品与合成藏品） ---------- */
 RG.COLLECTIBLES = [
   {
     id: 'vamp_fang', name: '吸血鬼之牙', icon: '牙', rarity: 'epic',
-    effects: { lifesteal_add: 0.08, regenPct_add: 0.008, maxHp_mult: 0.85 }, tag: '高攻速 / 近战',
+    effects: { lifesteal_add: 0.04, regenPct_add: 0.008, maxHp_mult: 0.85 }, tag: '高攻速 / 近战',
     desc: '据说取自一位不愿死去的伯爵。牙根仍带着温热，握久了会听见有人在耳边劝你“再咬一口”。'
   },
 
@@ -399,7 +473,7 @@ RG.COLLECTIBLES = [
 
   {
     id: 'swift_boots', name: '疾风之靴', icon: '靴', rarity: 'common',
-    effects: { moveSpeed_mult: 1.25, defense_add: -1 }, tag: '走位流',
+    effects: { moveSpeed_mult: 1.10, defense_add: -1 }, tag: '走位流',
     desc: '鞋底刻着一行小字：“跑得快的人，不需要盔甲。”落款已被磨平。'
   },
 
@@ -447,7 +521,7 @@ RG.COLLECTIBLES = [
 
   {
     id: 'vamp_ring', name: '吸血指环', icon: '戒', rarity: 'common',
-    effects: { lifesteal_add: 0.03, regenPct_add: 0.005, maxHp_add: -10 }, tag: '续航',
+    effects: { lifesteal_add: 0.02, regenPct_add: 0.005, maxHp_add: -10 }, tag: '续航',
     desc: '当铺里最常见的赃物。戴着它，你会慢慢觉得别人的血比自己的暖。'
   },
 
@@ -495,7 +569,7 @@ RG.COLLECTIBLES = [
 
   {
     id: 'curse_crown', name: '咒力王冠', icon: '冠', rarity: 'epic',
-    effects: { atkPerCurse: 0.10 }, tag: '诅咒流 · 攻击',
+    effects: { atkPerCurseCurve: 0.10 }, tag: '诅咒流 · 攻击曲线',
     desc: '一顶镶满黑宝石的旧王冠。每颗宝石都对应一条诅咒，戴得越久，越舍不得摘。'
   },
 
@@ -513,14 +587,26 @@ RG.COLLECTIBLES = [
 
   {
     id: 'curse_veil', name: '无咒面纱', icon: '纱', rarity: 'legend',
-    effects: { curseVeil: 1 }, tag: '传说 · 无视诅咒负面',
+    effects: { curseVeil: 1 }, tag: '传说 · 无视所有诅咒负面',
+    gate: { minWave: 15, source: 'boss' },
     desc: '织入面纱的是一段“未发生的诅咒”。戴上它，诅咒仍在，只是不再碰你。'
   },
 
   {
-    id: 'fate_reversal', name: '命运反转', icon: '逆', rarity: 'legend',
-    effects: { curseBless: 1 }, tag: '传说 · 全体交换',
-    desc: '一面裂开的双面镜。所有诅咒在镜中调转方向，连纯负面也逃不过。'
+    id: 'broken_watch', name: '破碎的怀表', icon: '表', rarity: 'common',
+    effects: {}, storyOnly: true, unique: true, tag: '故事藏品',
+    desc: '表盖裂了一道细缝，指针停在 3:17，再也没有动过。把它贴在耳边，能听见两声滴答：一声来自表里，另一声像是从很远的地方应答。表壳内侧刻着半句话——“另一半在……”。'
+  },
+  {
+    id: 'fate_rebirth', name: '崭新命运', icon: '新', rarity: 'legend',
+    effects: { clearCollectibles: 1 }, tag: '传说 · 清空诅咒与其他藏品 / 回满生命 / 与怀表合成',
+    gate: { minWave: 15, source: 'boss' },
+    desc: '一张还没有写过任何命运的白纸。入手时，所有诅咒与其他藏品都会被抹去，生命回到满值；若你随身带着一块破碎的怀表，它会与白纸拼成另一种命运。'
+  },
+  {
+    id: 'fate_reversal', name: '命运翻转', icon: '逆', rarity: 'legend',
+    effects: { curseBless: 1 }, fusedOnly: true, tag: '传说 · 翻转所有诅咒负面',
+    desc: '白纸与破碎的怀表拼合后的完整命运。表盘上不再是指针，而是一圈倒着走的刻度；自此以后，你身上每一条诅咒的负面都会被翻成收益。'
   },
   {
     id: 'butcher_cleaver', name: '屠夫砍刀', icon: '刀', rarity: 'common',
@@ -566,7 +652,7 @@ RG.COLLECTIBLES = [
 
   {
     id: 'wind_bell', name: '风铃', icon: '铃', rarity: 'common',
-    effects: { moveSpeed_mult: 1.15, dodge_add: 0.05, defense_add: -1 }, tag: '走位 / 闪避',
+    effects: { moveSpeed_mult: 1.06, dodge_add: 0.05, defense_add: -1 }, tag: '走位 / 闪避',
     desc: '挂在驿站檐角的小铃。风一响，赶路的人就忍不住加快脚步，哪怕前面是悬崖。'
   },
 
@@ -578,7 +664,7 @@ RG.COLLECTIBLES = [
 
   {
     id: 'old_compass', name: '旧罗盘', icon: '盘', rarity: 'common',
-    effects: { reroll_add: 1, moveSpeed_mult: 1.05, maxHp_add: -8 }, tag: '运营 / 探索',
+    effects: { reroll_add: 1, moveSpeed_mult: 1.02, maxHp_add: -8 }, tag: '运营 / 探索',
     desc: '指针不指北，只指“有东西的地方”。前任主人说它从不出错，只是不保证那东西是宝箱。'
   },
 
@@ -602,7 +688,7 @@ RG.COLLECTIBLES = [
 
   {
     id: 'war_drum', name: '战鼓皮', icon: '鼓', rarity: 'rare',
-    effects: { atkSpeed_mult: 1.12, moveSpeed_mult: 1.08, defense_add: -3 }, tag: '攻速 / 机动',
+    effects: { atkSpeed_mult: 1.12, moveSpeed_mult: 1.04, defense_add: -3 }, tag: '攻速 / 机动',
     desc: '一小片绷紧的鼓皮，敲一下心跳就跟着加速。老兵说，鼓声一响，退路就没了。'
   },
 
@@ -613,7 +699,7 @@ RG.COLLECTIBLES = [
   },
   {
     id: 'succubus_ring', name: '魅魔指环', icon: '魅', rarity: 'epic',
-    effects: { lifesteal_add: 0.06, atk_mult: 1.12, maxHp_mult: 0.9 }, tag: '吸血 / 欲望',
+    effects: { lifesteal_add: 0.03, atk_mult: 1.12, maxHp_mult: 0.9 }, tag: '吸血 / 欲望',
     desc: '戒面是一张半闭的眼。戴上后，你会在敌人流血时感到一阵不合时宜的愉悦。'
   },
 
@@ -655,14 +741,44 @@ RG.COLLECTIBLES = [
 
   {
     id: 'blood_bride_dress', name: '血嫁衣', icon: '嫁', rarity: 'legend',
-    effects: { atk_mult: 1.35, lifesteal_add: 0.05, maxHp_mult: 0.82 }, tag: '吸血 / 爆发',
+    effects: { atk_mult: 1.35, lifesteal_add: 0.03, maxHp_mult: 0.82 }, tag: '吸血 / 爆发',
     desc: '一件永远干不透的红色嫁衣。穿上它的人都说，婚礼进行到一半，新郎就不见了。'
+  },
+  {
+    id: 'torn_letter', name: '残破家书', icon: '信', rarity: 'common',
+    effects: {}, storyOnly: true, tag: '故事藏品',
+    desc: '信纸边缘被火燎过，只剩半句“等打完这一仗，我就回来”。落款处的名字被水洇开了，看不清是谁。'
+  },
+  {
+    id: 'empty_frame', name: '空白相框', icon: '框', rarity: 'common',
+    effects: {}, storyOnly: true, tag: '故事藏品',
+    desc: '相框里没有照片，只有一层反复擦拭留下的薄痕。背面刻着一行小字：别让她看见我现在的样子。'
+  },
+  {
+    id: 'rusty_key', name: '无名钥匙', icon: '钥', rarity: 'rare',
+    effects: {}, storyOnly: true, tag: '故事藏品',
+    desc: '钥匙齿纹早就磨平了，挂在腰间会发出很轻的响。你总觉得它应该能打开某扇门，但一直没找到那扇门。'
+  },
+  {
+    id: 'wax_doll', name: '蜡泪人偶', icon: '偶', rarity: 'rare',
+    effects: {}, storyOnly: true, tag: '故事藏品',
+    desc: '人偶的脸被烛泪盖住了一半，剩下的一半在笑。它的左手缺了一根小指，断口很旧，像是被人反复摩挲过。'
+  },
+  {
+    id: 'unfinished_map', name: '未竟地图', icon: '图', rarity: 'epic',
+    effects: {}, storyOnly: true, tag: '故事藏品',
+    desc: '地图画到一半就停了，最后一笔停在海岸线外。角落里写着“此处之后，别信罗盘”。'
+  },
+  {
+    id: 'forgotten_crown', name: '遗忘王冠', icon: '冠', rarity: 'legend',
+    effects: {}, storyOnly: true, tag: '故事藏品',
+    desc: '王冠内侧刻着十几个被凿掉的名字。戴着它的人不会变强，只会偶尔梦见一座没有门的宫殿。'
   }
 ];
 
 /* ---------- 8. 诅咒表（第 9 节） ----------
- * 设计口径：诅咒必须以负面为主，正面收益只能作为「诱饵」，不能抵消负面。
- * 每条诅咒的负面都同时作用于生存 / 输出 / 机动中的至少两项。 */
+ * v50：诅咒只保留负面效果，旧数据中的正向诱饵在 player.baseCurseEffects 中统一过滤。
+ * Boss 专属诅咒带 bossOnly 标记，只由对应 Boss 击败后掉落，不进入随机诅咒池。 */
 RG.CURSES = [
   {
     id: 'blood_oath', name: '诅咒·血誓', icon: '咒', rarity: 'curse',
@@ -787,7 +903,7 @@ RG.CURSES = [
   },
 
   {
-    id: 'shame_brand', name: '诅咒·羞烙印', icon: '羞', rarity: 'curse',
+    id: 'shame_brand', name: '诅咒·烙印', icon: '羞', rarity: 'curse',
     neg: '金币 -25% · 移速 -10%', pos: '闪避 +10% · 暴击伤害 +25%',
     effects: { gold_mult: 0.75, moveSpeed_mult: 0.9, dodge_add: 0.1, critDmg_add: 0.25 },
     desc: '烙印在看不见的地方。你总想躲，可一旦躲开，反击就格外狠。'
@@ -805,21 +921,91 @@ RG.CURSES = [
     neg: '最大生命 -22% · 攻速 -10%', pos: '攻击力 +25% · 吸血 +5%',
     effects: { maxHp_mult: 0.78, atkSpeed_mult: 0.9, atk_mult: 1.25, lifesteal_add: 0.05 },
     desc: '誓词只有一句：“直到死亡把我们分开。”可死亡看起来并不打算守约。'
+  },
+  {
+    id: 'blood_contract', name: '诅咒·血契', icon: '契', rarity: 'curse',
+    neg: '每秒流失 0.8% 最大生命', pos: '',
+    effects: { regenPct_add: -0.008 },
+    desc: '血契石上那道没写完的签名终于渗出血来。你每走一步，都在替某个看不见的人偿还利息。'
+  },
+  {
+    id: 'boss_heavy', name: '诅咒·重压', icon: '压', rarity: 'curse', bossOnly: true,
+    neg: '攻速 -12% · 攻击力 -8%', pos: '',
+    effects: { atkSpeed_mult: 0.88, atk_mult: 0.92 },
+    desc: '重装统领倒下后，它的铁靴仍踩在你肩上。每次挥刀都比上一次更沉。'
+  },
+  {
+    id: 'boss_slime', name: '诅咒·酸蚀', icon: '酸', rarity: 'curse', bossOnly: true,
+    neg: '防御力 -15% · 受到伤害 +12%', pos: '',
+    effects: { defense_mult: 0.85, damageTaken_mult: 1.12 },
+    desc: '腐化粘液的酸还留在伤口边缘。它不疼，只是让你的盔甲一层层变薄。'
+  },
+  {
+    id: 'boss_skeleton', name: '诅咒·骨枯', icon: '枯', rarity: 'curse', bossOnly: true,
+    neg: '最大生命 -8% · 防御 -2', pos: '',
+    effects: { maxHp_mult: 0.92, defense_add: -2 },
+    desc: '白骨将军的骨粉落进你的血里。你仍站着，但身体里有一小块已经开始风化。'
+  },
+  {
+    id: 'boss_archer', name: '诅咒·猎印', icon: '猎', rarity: 'curse', bossOnly: true,
+    neg: '暴击率 -5% · 暴击伤害 -15%', pos: '',
+    effects: { crit_add: -0.05, critDmg_add: -0.15 },
+    desc: '猎场守望的最后一箭没有射穿你，只在你眉心留下一个记号。从那以后，你总差一点才能命中要害。'
+  },
+  {
+    id: 'boss_bat', name: '诅咒·夜缚', icon: '夜', rarity: 'curse', bossOnly: true,
+    neg: '移速 -12%', pos: '',
+    effects: { moveSpeed_mult: 0.88 },
+    desc: '夜翼母皇的尖啸钻进脚踝。你跑得越急，越觉得有什么东西从背后轻轻拽住你。'
+  },
+  {
+    id: 'boss_mage', name: '诅咒·奥蚀', icon: '蚀', rarity: 'curse', bossOnly: true,
+    neg: '技能伤害 -15%', pos: '',
+    effects: { skillDmg_mult: 0.85 },
+    desc: '奥术畸体的相位残响缠上你的法术。咒文仍能念完，只是每一道术式都比原来暗一截。'
   }
 ];
 
+/* Boss 专属诅咒：击败对应 Boss 后强制叠加一层，不进入随机诅咒池。
+ * 重装 / 史莱姆 / 骷髅 / 弓箭 / 蝙蝠 / 奥术，每种 Boss 一条。 */
+RG.BOSS_CURSES = {
+  heavy: 'boss_heavy',
+  slime: 'boss_slime',
+  skeleton: 'boss_skeleton',
+  archer: 'boss_archer',
+  bat: 'boss_bat',
+  mage: 'boss_mage'
+};
+
+/* 藏品附带诅咒：获得藏品时同步获得对应诅咒；诅咒本身仍走统一诅咒结算。 */
+RG.COLLECTIBLE_BOUND_CURSES = {
+  blood_pact: 'blood_contract',
+  glass_cannon: 'glass_body',
+  greed_eye: 'greedy_gaze',
+  berserk_heart: 'blind_rage',
+  arcane_orb: 'mana_burn',
+  longbow_string: 'blind_eye',
+  iron_will: 'iron_shackle',
+  frost_heart: 'frost_vein',
+  merchant_seal: 'caravan_doom',
+  blood_bride_dress: 'bleeding_vow'
+};
+RG.COLLECTIBLES.forEach(function (c) {
+  if (RG.COLLECTIBLE_BOUND_CURSES[c.id]) c.grantCurse = RG.COLLECTIBLE_BOUND_CURSES[c.id];
+});
+
 /* ---------- 9. 敌人与词缀（第 11 节） ---------- */
 RG.ENEMIES = {
-  slime: { type: 'slime', name: '史莱姆', hp: 30, atk: 5, speed: 70, exp: 4, radius: 16, color: '#7DD3FC', shape: 'slime', ai: 'chase' },
-  bat: { type: 'bat', name: '蝙蝠', hp: 18, atk: 4, speed: 130, exp: 3, radius: 12, color: '#C4B5FD', shape: 'bat', ai: 'weave' },
-  skeleton: { type: 'skeleton', name: '骷髅兵', hp: 45, atk: 8, speed: 90, exp: 6, radius: 15, color: '#E5E7EB', shape: 'bone', ai: 'chase' },
-  archer: { type: 'archer', name: '弓箭手', hp: 28, atk: 7, speed: 80, exp: 7, radius: 14, color: '#FACC15', shape: 'archer', ai: 'kite', keep: 250 },
-  mage: { type: 'mage', name: '法师怪', hp: 25, atk: 10, speed: 65, exp: 8, radius: 14, color: '#A855F7', shape: 'cast', ai: 'kite', keep: 300, castCd: 2 },
-  heavy: { type: 'heavy', name: '重装兵', hp: 90, atk: 12, speed: 55, exp: 12, radius: 24, color: '#F97316', shape: 'heavy', ai: 'chase', defense: 15 },
+  slime: { type: 'slime', name: '史莱姆', hp: 30, atk: 5, speed: 70, exp: 4, radius: 16, color: '#7DD3FC', shape: 'slime', ai: 'chase', weak: 'fire', resist: 'poison' },
+  bat: { type: 'bat', name: '蝙蝠', hp: 18, atk: 4, speed: 170, exp: 3, radius: 12, color: '#C4B5FD', shape: 'bat', ai: 'weave', weak: 'lightning', resist: 'poison' },
+  skeleton: { type: 'skeleton', name: '骷髅兵', hp: 45, atk: 8, speed: 90, exp: 6, radius: 15, color: '#E5E7EB', shape: 'bone', ai: 'chase', weak: 'fire', resist: 'poison' },
+  archer: { type: 'archer', name: '弓箭手', hp: 28, atk: 7, speed: 80, exp: 7, radius: 14, color: '#FACC15', shape: 'archer', ai: 'kite', keep: 250, weak: 'lightning', resist: 'poison' },
+  mage: { type: 'mage', name: '法师怪', hp: 25, atk: 10, speed: 65, exp: 8, radius: 14, color: '#A855F7', shape: 'cast', ai: 'kite', keep: 300, castCd: 2, weak: 'poison', resist: 'fire' },
+  heavy: { type: 'heavy', name: '重装兵', hp: 90, atk: 12, speed: 55, exp: 12, radius: 24, color: '#F97316', shape: 'heavy', ai: 'chase', defense: 15, weak: 'lightning', resist: 'fire' },
   /* 猎场守望专属猎犬：只作为 Boss 召唤物，不进入普通波次解锁池 */
-  hound: { type: 'hound', name: '猎犬', hp: 38, atk: 8, speed: 155, exp: 5, radius: 15, color: '#D6A56A', shape: 'hound', ai: 'chase' },
+  hound: { type: 'hound', name: '猎犬', hp: 38, atk: 8, speed: 155, exp: 5, radius: 15, color: '#D6A56A', shape: 'hound', ai: 'chase', weak: 'frost', resist: 'poison' },
   /* 重装统领专属召唤物：沿用 heavy 轮廓，不进入普通波次解锁池 */
-  shieldman: { type: 'heavy', name: '盾兵', hp: 70, atk: 7, speed: 45, exp: 5, radius: 18, color: '#FDBA74', shape: 'heavy', ai: 'chase', defense: 20 }
+  shieldman: { type: 'heavy', name: '盾兵', hp: 70, atk: 7, speed: 45, exp: 5, radius: 18, color: '#FDBA74', shape: 'heavy', ai: 'chase', defense: 20, weak: 'lightning', resist: 'fire' }
 };
 /* 商队守卫：事件专属精英，1 重装 / 2 弓箭 / 1 法师；
  * 每名守卫只带 1 个可预警技能，血量与攻击均高于普通同类。 */
@@ -856,8 +1042,8 @@ RG.CARAVAN_GUARDS = {
     skillIds: ['nova'],
     skills: {
       nova: {
-        kind: 'blink', warn: 'targetCircle', label: '奥术新星', telegraph: 0.65, cd: 4.5,
-        radius: 165, mult: 1.5, knock: 18, rangePref: 'near'
+        kind: 'blink', warn: 'targetCircle', label: '奥术新星', telegraph: 1.2, cd: 5.2,
+        radius: 115, mult: 1.5, knock: 18, rangePref: 'near'
       }
     },
     summon: { hpTriggers: [] },
@@ -883,7 +1069,7 @@ RG.BOSSES = {
     type: 'heavy', name: '重装统领', title: '钢铁碾压者', color: '#FB923C',
     hpMult: 8, atkMult: 2.0, defense: 18, radius: 48, speed: 60, expMult: 1.5,
     firstDelay: 2.0,
-    skillIds: ['charge', 'slam', 'iron_wall'],
+    skillIds: ['charge', 'slam', 'gravity_chain', 'iron_wall'],
     utility: 'iron_wall',
     skills: {
       charge: {
@@ -901,6 +1087,14 @@ RG.BOSSES = {
           { delay: 0.5, kind: 'ring', inner: 120, outer: 260, mult: 0.8, knock: 20, shake: 7 },
           { delay: 1.0, kind: 'ring', inner: 180, outer: 320, mult: 0.8, knock: 20, shake: 7 }
         ]
+      },
+      gravity_chain: {
+        kind: 'gravity', warn: 'line', label: '重力锁链', telegraph: 0.85, cd: 9,
+        length: 560, width: 78, mult: 1.15, pull: 150, lineLock: true, rangePref: 'mid',
+        /* 命中后把玩家往 Boss 方向拽，并施加重力压制：
+           攻速 / 移速各 -25%，暴击率 -10 个百分点，持续 5 秒。
+           锁链是可躲的直线技能，逼玩家在拉扯时横移，而不是无脑绕圈。 */
+        debuff: { duration: 5, attackSpeedPct: 0.25, moveSpeedPct: 0.25, critFlat: 0.10 }
       },
       iron_wall: {
         kind: 'guard', warn: 'circle', label: '铁壁架盾', telegraph: 0.4, cd: 12,
@@ -1169,17 +1363,23 @@ RG.SHOP = [
 /* ---------- 11. 效果文案（tooltip / 卡片共用） ---------- */
 RG.EFFECT_LABEL = {
   maxHp_add: '最大生命', maxHp_mult: '最大生命', atk_add: '攻击力', atk_mult: '攻击力',
-  defense_add: '防御力', crit_add: '暴击率', critDmg_add: '暴击伤害',
+  maxHpPct_add: '最大生命', atkPct_add: '攻击力',
+  defense_add: '防御力', defense_mult: '防御力', crit_add: '暴击率', critDmg_add: '暴击伤害',
+  shieldBlock: '格挡减伤', shieldArc: '格挡角度', doubleShot: '二连射',
+  arcaneEcho: '经验球回蓝', lowHpAtk: '低血攻击', lowHpThreshold: '低血阈值',
+  killAtkSpeed: '击杀攻速', killAtkDuration: '击杀攻速持续', killStackMax: '击杀攻速层数',
+  manaOnSkillHit: '技能命中回蓝',
   atkSpeed_add: '攻击速度', atkSpeed_mult: '攻击速度', range_mult: '射程',
   moveSpeed_mult: '移动速度', moveSpeed_add: '移动速度', cdr_add: '冷却缩减',
   lifesteal_add: '吸血', regen_add: '每秒生命', regenPct_add: '每秒最大生命', skillLv_add: '当前主动技能等级',
   reflect: '反伤', reflect_add: '反伤', skillDmg_mult: '技能伤害', maxMana_add: '最大法力',
   gold_mult: '金币获取', exp_mult: '经验获取', dodge_add: '闪避', damageTaken_mult: '受到伤害',
   revive_once: '复活', executeThreshold: '斩杀线', onHitSlow: '命中减速', manaRegen_add: '每秒法力',
-  reroll_add: '重掷次数'
+  reroll_add: '重掷次数', atkPerCurseCurve: '诅咒层数攻击曲线'
 };
 RG.EFFECT_UNIT = {
   maxHp_add: 'flat', atk_add: 'flat', defense_add: 'flat', atkSpeed_add: 'flat',
+  maxHpPct_add: 'pct', atkPct_add: 'pct',
   moveSpeed_add: 'flat', cdr_add: 'pct', skillLv_add: 'count',
   regen_add: 'rate', regenPct_add: 'pct', lieflesteal_add: 'pct', lifesteal_add: 'pct', crit_add: 'pct',
   critDmg_add: 'flat', dodge_add: 'pct', reflect: 'pct', reflect_add: 'pct',
@@ -1189,7 +1389,7 @@ RG.EFFECT_UNIT = {
 
 /* 把 effects 转成卡片/悬浮提示用的行：{ text(不含正负号, 由 UI 决定颜色与符号), positive, sign }
    返回的 text 只描述幅度，符号交给调用方渲染；sign=false 的行自带完整句式不参与前缀 */
-RG.describeEffect = function (key, value) {
+const describeEffectZh = function (key, value) {
   const label = RG.EFFECT_LABEL[key] || key;
   if (key === 'revive_once') {
     return { text: '死亡时以 30% 生命复活一次', positive: true, sign: false };
@@ -1203,6 +1403,9 @@ RG.describeEffect = function (key, value) {
   if (key === 'damageTaken_mult') {
     const pct = Math.round(Math.abs(value - 1) * 100);
     return { text: '受到伤害 ' + (value > 1 ? '+' : '-') + pct + '%', positive: value < 1, sign: false };
+  }
+  if (key === 'atkPerCurseCurve') {
+    return { text: '攻击力 ×[1 + ' + Math.round(value * 100) + '% × n/√(1+n/300)]，n 为诅咒层数', positive: true, sign: false };
   }
   if (key === 'atkPerCurse') {
     return { text: '每层诅咒 攻击力 +' + Math.round(value * 100) + '%', positive: true, sign: false };
@@ -1219,6 +1422,52 @@ RG.describeEffect = function (key, value) {
   if (key === 'curseVeil') {
     return { text: '无视诅咒的负面效果', positive: true, sign: false };
   }
+  if (key === 'curseBless') {
+    return { text: '所有诅咒的负面效果翻转为收益', positive: true, sign: false };
+  }
+  if (key === 'collectibleBless') {
+    return { text: '非传说藏品属性反转；传说藏品与复活 / 斩杀 / 护盾等特性不变', positive: true, sign: false };
+  }
+  if (key === 'clearCollectibles') {
+    return { text: '获得时清空所有诅咒与其他藏品（保留命运翻转），并回满生命；若带有破碎的怀表，则合成为命运翻转', positive: true, sign: false };
+  }
+  if (key === 'noNaturalRegen') {
+    return { text: '自然生命恢复与流失归零', positive: false, sign: false };
+  }
+  if (key === 'lifesteal_add') {
+    return { text: '吸血 ' + Math.round(Math.abs(value) * 100) + '%（回复量按实际伤害×' +
+      (RG.CFG.lifestealFactor || 0.5) + '）', positive: value >= 0, sign: true };
+  }
+  if (key === 'shieldBlock') {
+    return { text: '正面格挡减伤 ' + Math.round(value * 100) + '%', positive: true, sign: false };
+  }
+  if (key === 'shieldArc') {
+    return { text: '格挡扇区角度固定，不随等级变化', positive: true, sign: false };
+  }
+  if (key === 'doubleShot') {
+    return { text: '普攻有 ' + Math.round(value * 100) + '% 概率追加一箭', positive: true, sign: false };
+  }
+  if (key === 'arcaneEcho') {
+    return { text: '每拾取 1 颗经验球，回复 ' + Math.round(value) + ' 点法力', positive: true, sign: false };
+  }
+  if (key === 'lowHpAtk') {
+    return { text: '生命过低时攻击力 +' + Math.round(value * 100) + '%', positive: true, sign: false };
+  }
+  if (key === 'lowHpThreshold') {
+    return { text: '生命低于 ' + Math.round(value * 100) + '% 时触发低血增益', positive: true, sign: false };
+  }
+  if (key === 'killAtkSpeed') {
+    return { text: '击杀后攻速 +' + Math.round(value * 100) + '%', positive: true, sign: false };
+  }
+  if (key === 'killAtkDuration') {
+    return { text: '击杀攻速持续 ' + Math.round(value * 10) / 10 + ' 秒', positive: true, sign: false };
+  }
+  if (key === 'killStackMax') {
+    return { text: '击杀攻速最多叠 ' + Math.round(value) + ' 层', positive: true, sign: false };
+  }
+  if (key === 'manaOnSkillHit') {
+    return { text: '技能命中敌人时回复 ' + Math.round(value) + ' 点法力', positive: true, sign: false };
+  }
   if (key.indexOf('_mult') >= 0) {
     return { text: label + ' ' + Math.round(Math.abs(value - 1) * 100) + '%', positive: value >= 1, sign: true };
   }
@@ -1233,6 +1482,13 @@ RG.describeEffect = function (key, value) {
     return { text: label + ' ' + Math.round(Math.abs(value) * 100) + '%', positive: value >= 0, sign: true };
   }
   return { text: label + ' ' + Math.abs(value), positive: value >= 0, sign: true };
+};
+
+/* 英文模式下把中文效果句交给 i18n；中文模式保持原实现，避免改坏既有结算文案 */
+RG.describeEffect = function (key, value) {
+  const out = describeEffectZh(key, value);
+  if (RG.i18n && RG.i18n.lang === 'en') return RG.i18n.effect(key, value, out);
+  return out;
 };
 
 /* 3 条奖励类型权重（7.1）：升级三选一只出属性与技能，藏品 / 诅咒全部走事件与特殊掉落 */

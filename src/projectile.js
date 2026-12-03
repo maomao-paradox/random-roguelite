@@ -122,6 +122,7 @@ RG.proj = (function () {
     const pr = base(p, p.pos.x + Math.cos(dir) * 18, p.pos.y + Math.sin(dir) * 18, dir, 700, 'arrow');
     pr.owner = 'player';
     pr.mult = mult;
+    pr.element = 'physical';
     pr.pierce = !!opts.pierce;
     pr.forceCrit = !!opts.forceCrit;
     pr.color = p.cls.color;
@@ -135,6 +136,7 @@ RG.proj = (function () {
     const pr = base(p, p.pos.x + Math.cos(dir) * 16, p.pos.y + Math.sin(dir) * 16, dir, 500, 'bolt');
     pr.owner = 'player';
     pr.mult = mult;
+    pr.element = 'physical';
     pr.splash = opts.splash || 40;
     pr.forceCrit = !!opts.forceCrit;
     pr.color = RG.PAL.mana;
@@ -151,6 +153,7 @@ RG.proj = (function () {
     pr.mult = mult;
     pr.pierce = !!opts.pierce;
     pr.isSkill = true;
+    pr.element = opts.element || p._skillElement || 'physical';
     pr.skillPower = opts.skillPower || p._skillPower || 1;
     if (opts.splash) pr.splash = opts.splash;
     if (opts.poison) { pr.poison = opts.poison; pr.poisonDur = opts.poisonDur || 5; }
@@ -174,6 +177,7 @@ RG.proj = (function () {
     pr.pierce = true;
     pr.maxPierce = opts.pierce || 2;
     pr.isSkill = true;
+    pr.element = opts.element || p._skillElement || 'physical';
     pr.skillPower = opts.skillPower || p._skillPower || 1;
     pr.color = RG.PAL.mana;
     pr.r = 8;
@@ -193,6 +197,7 @@ RG.proj = (function () {
     pr.mult = mult;
     pr.pierce = true;
     pr.isSkill = true;
+    pr.element = opts.element || p._skillElement || 'physical';
     pr.skillPower = opts.skillPower || p._skillPower || 1;
     pr.color = RG.PAL.epic || RG.PAL.mana;
     pr.r = 9;
@@ -202,23 +207,112 @@ RG.proj = (function () {
     return pr;
   }
 
-  /* 追猎箭：自带转向，依次锁定未命中过的敌人，最多 hits 次 */
-  function spawnHomingArrow(p, game, dir, mult, opts) {
+  /* 追猎箭：以“上一次命中目标 / 首次施放时的玩家”为圆心，在角色攻击范围内选最近的下一个目标。
+   * 命中后会更新圆心，因此最远可以沿着目标群一路跳 5 次，而不是被玩家当前位置限制。 */
+  function huntingTarget(pr, game) {
+    const p = game.player;
+    if (!p || !p.pos || !pr.range) return null;
+    const enemies = game.enemies || [];
+    const cx = (typeof pr.seekCenterX === 'number') ? pr.seekCenterX : p.pos.x;
+    const cy = (typeof pr.seekCenterY === 'number') ? pr.seekCenterY : p.pos.y;
+    const locked = pr.targetId ? enemies.filter(function (e) { return e.id === pr.targetId; })[0] : null;
+    if (locked && !locked.dead && !locked.crate && locked.pos &&
+        pr.hit.indexOf(locked.id) < 0 &&
+        U.dist(cx, cy, locked.pos.x, locked.pos.y) <= pr.range) {
+      return locked;
+    }
+    pr.targetId = null;
+    let best = null, bestD = Infinity;
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e || e.dead || e.crate || !e.pos || pr.hit.indexOf(e.id) >= 0) continue;
+      const d = U.dist(cx, cy, e.pos.x, e.pos.y);
+      if (d > pr.range) continue;
+      if (d < bestD) { bestD = d; best = e; }
+    }
+    if (best) {
+      if (pr.targetId !== best.id) pr.lockTime = 0;
+      pr.targetId = best.id;
+    }
+    return best;
+  }
+
+  function steerHunting(pr, game, dt) {
+    /* 命中后先沿原方向穿出一小段，再开始转向；避免在目标体内原地拐弯 */
+    if (pr.seekDelay > 0) {
+      pr.seekDelay = Math.max(0, pr.seekDelay - dt);
+      return;
+    }
+    const target = huntingTarget(pr, game);
+    if (!target) {
+      pr.seekIdle = (pr.seekIdle || 0) + dt;
+      if (pr.seekIdle > 0.32) pr.dead = true;
+      return;
+    }
+    pr.seekIdle = 0;
+    pr.lockTime = (pr.lockTime || 0) + dt;
+    const dx = target.pos.x - pr.x;
+    const dy = target.pos.y - pr.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    const aim = U.angleTo(pr.x, pr.y, target.pos.x, target.pos.y);
+    let diff = aim - pr.dir;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    /* 近目标提高转向增益，避免箭头以目标为圆心绕圈；真正贴脸或锁定超时则直接收束 */
+    const k = 10 + 50 * Math.max(0, 1 - dist / 150);
+    const captureR = (target.r || 0) + pr.r + 20;
+    const deadline = 0.24 + (dist / pr.speed) * 0.75;
+    if (dist <= captureR || pr.lockTime > deadline) {
+      pr.dir = aim;
+    } else {
+      pr.dir += diff * (1 - Math.exp(-k * dt));
+    }
+    pr.vx = Math.cos(pr.dir) * pr.speed;
+    pr.vy = Math.sin(pr.dir) * pr.speed;
+  }
+
+  function spawnHuntingArrow(p, game, dir, mult, opts) {
     opts = opts || {};
-    const pr = base(p, p.pos.x + Math.cos(dir) * 18, p.pos.y + Math.sin(dir) * 18, dir, 640, 'arrow');
+    const speed = 700 * 1.5;              // 普攻箭速 700 的 1.5 倍
+    const range = Math.max(80, opts.range || p.stats.range || 520);
+    const maxHits = Math.max(1, Math.floor(opts.hits || 5));
+    const pr = base(p, p.pos.x + Math.cos(dir) * 18, p.pos.y + Math.sin(dir) * 18, dir, speed, 'hunting');
     pr.owner = 'player';
     pr.mult = mult;
     pr.pierce = true;
-    pr.homing = true;
-    pr.maxHits = opts.hits || 5;
-    pr.speed = 640;
+    pr.hunting = true;
+    pr.maxPierce = maxHits;
+    pr.maxHits = maxHits;
+    pr.range = range;
+    pr.targetId = null;
+    pr.seekIdle = 0;
+    pr.seekDelay = 0;
+    pr.seekCenterX = p.pos.x;
+    pr.seekCenterY = p.pos.y;
     pr.isSkill = true;
+    pr.element = opts.element || p._skillElement || 'physical';
     pr.skillPower = opts.skillPower || p._skillPower || 1;
-    pr.color = p.cls.color;
-    pr.len = 24;
-    pr.life = 4.2;
+    pr.color = '#5EEAD4';
+    pr.glow = '#22D3EE';
+    pr.trailLife = 0.22;
+    pr.r = 5;
+    /* 转向会多走一段路，给足追猎时间；没有目标时 seekIdle 会提前收尾 */
+    const leg = range / speed;
+    pr.life = Math.max(0.9, leg * 1.35 + leg * 0.55 * 3);
+    pr.lifeLeg = leg * 1.6;   // 每次命中后再买一段追击路程，避免边缘目标追不完
+    const first = huntingTarget(pr, game);
+    if (first) {
+      pr.dir = U.angleTo(pr.x, pr.y, first.pos.x, first.pos.y);
+      pr.vx = Math.cos(pr.dir) * speed;
+      pr.vy = Math.sin(pr.dir) * speed;
+    }
     game.projectiles.push(pr);
     return pr;
+  }
+
+  /* 兼容旧调用名：追猎箭已改为自动转向、连续命中，不再走直线穿透 */
+  function spawnHomingArrow(p, game, dir, mult, opts) {
+    return spawnHuntingArrow(p, game, dir, mult, opts);
   }
 
   function spawnEnemyShot(e, game, dir) {
@@ -253,6 +347,7 @@ RG.proj = (function () {
     pr.mult = mult;
     pr.splash = splash;
     pr.isSkill = true;
+    pr.element = 'fire';
     pr.skillPower = p._skillPower || 1;
     pr.color = RG.PAL.rage;
     pr.r = 11;
@@ -273,21 +368,30 @@ RG.proj = (function () {
     game.enemies.forEach(function (e) {
       if (e.dead || e === primary) return;
       if (U.dist(pr.x, pr.y, e.pos.x, e.pos.y) <= radius + e.r) {
-        RG.combat.dealDamage(game.player, e, (pr.mult || 1) * 0.5, game, { splash: true, skill: pr.isSkill, skillPower: pr.skillPower || 1 });
+        RG.combat.dealDamage(game.player, e, (pr.mult || 1) * 0.5, game, {
+          splash: true, skill: pr.isSkill, skillPower: pr.skillPower || 1,
+          element: pr.element || 'physical'
+        });
       }
     });
     /* 溅射同样覆盖围墙单片 */
     if (game.walls && RG.wall) {
       RG.wall.hitInRadius(game, pr.x, pr.y, radius, function (pc) {
         if (pc === primary) return;
-        RG.combat.dealDamage(game.player, pc, (pr.mult || 1) * 0.5, game, { splash: true, skill: pr.isSkill, skillPower: pr.skillPower || 1 });
+        RG.combat.dealDamage(game.player, pc, (pr.mult || 1) * 0.5, game, {
+          splash: true, skill: pr.isSkill, skillPower: pr.skillPower || 1,
+          element: pr.element || 'physical'
+        });
       });
     }
     /* 溅射同样覆盖补给箱 */
     if (game.crates && RG.crate) {
       RG.crate.hitInRadius(game, pr.x, pr.y, radius, function (c) {
         if (c === primary) return;
-        RG.combat.dealDamage(game.player, c, (pr.mult || 1) * 0.5, game, { splash: true, skill: pr.isSkill, skillPower: pr.skillPower || 1 });
+        RG.combat.dealDamage(game.player, c, (pr.mult || 1) * 0.5, game, {
+          splash: true, skill: pr.isSkill, skillPower: pr.skillPower || 1,
+          element: pr.element || 'physical'
+        });
       });
     }
   }
@@ -297,11 +401,15 @@ RG.proj = (function () {
     for (let i = 0; i < list.length; i++) {
       const pr = list[i];
       if (pr.dead) continue;
+      const oldX = pr.x, oldY = pr.y;
       pr.life -= dt;
       if (pr.life <= 0) { pr.dead = true; continue; }
 
-      /* 追踪转向：锁定最近且未命中过的敌人，按最大转速慢慢拐过去 */
-      if (pr.homing && pr.owner === 'player' && pr.hit.length < pr.maxHits) {
+      /* 追猎箭：锁定当前索敌圆心范围内最近的未命中敌人，命中后立即改向下一个目标 */
+      if (pr.kind === 'hunting' && pr.owner === 'player' && pr.hit.length < pr.maxHits) {
+        steerHunting(pr, game, dt);
+        if (pr.dead) continue;
+      } else if (pr.homing && pr.owner === 'player' && pr.hit.length < pr.maxHits) {
         let best = null, bestD = 1e9;
         for (let j = 0; j < game.enemies.length; j++) {
           const e = game.enemies[j];
@@ -338,8 +446,10 @@ RG.proj = (function () {
         pr.pos.x = pr.x;
         pr.pos.y = pr.y;
       }
-      pr.trail.push({ x: pr.x, y: pr.y, life: 0.16 });
-      if (pr.trail.length > (pr.path ? 16 : 10)) pr.trail.shift();
+      const trailLife = pr.trailLife || 0.16;
+      pr.trail.push({ x: pr.x, y: pr.y, life: trailLife });
+      const trailMax = pr.path ? 16 : (pr.kind === 'hunting' ? 14 : 10);
+      if (pr.trail.length > trailMax) pr.trail.shift();
       pr.trail.forEach(function (t) { t.life -= dt; });
 
       /* 墙体截停所有弹体；玩家弹体命中时给墙片结算伤害 */
@@ -350,10 +460,20 @@ RG.proj = (function () {
           const e = game.enemies[j];
           if (e.dead) continue;
           if (pr.hit.indexOf(e.id) >= 0) continue;
-          if (U.dist(pr.x, pr.y, e.pos.x, e.pos.y) <= e.r + pr.r) {
+          /* 追猎箭按当前索敌圆心（首次玩家 / 命中后上一个目标）结算，不再以玩家位置限制 */
+          if (pr.kind === 'hunting') {
+            const hx = (typeof pr.seekCenterX === 'number') ? pr.seekCenterX : game.player.pos.x;
+            const hy = (typeof pr.seekCenterY === 'number') ? pr.seekCenterY : game.player.pos.y;
+            if (U.dist(hx, hy, e.pos.x, e.pos.y) > pr.range) continue;
+          }
+          const hitDist = pr.kind === 'hunting'
+            ? U.pointSegDist(e.pos.x, e.pos.y, oldX, oldY, pr.x, pr.y)
+            : U.dist(pr.x, pr.y, e.pos.x, e.pos.y);
+          if (hitDist <= e.r + pr.r) {
             RG.combat.dealDamage(game.player, e, pr.mult, game, {
               forceCrit: pr.forceCrit, skill: pr.isSkill, skillPower: pr.skillPower || 1,
-              color: pr.kind === 'fire' ? RG.PAL.rage : undefined
+              element: pr.element || 'physical',
+              color: pr.element !== 'physical' && RG.ELEMENTS[pr.element] ? RG.ELEMENTS[pr.element].color : undefined
             });
             /* 毒液箭：命中后挂持续中毒 */
             if (pr.poison && !e.dead && RG.enemy.applyPoison) {
@@ -368,6 +488,16 @@ RG.proj = (function () {
               break;
             }
             if (pr.pierce) {
+              if (pr.kind === 'hunting') {
+                /* 下一段的索敌圆心是刚刚命中的目标，而不是玩家 */
+                pr.seekCenterX = e.pos.x;
+                pr.seekCenterY = e.pos.y;
+                pr.targetId = null;
+                pr.seekIdle = 0;
+                pr.lockTime = 0;
+                pr.seekDelay = 0.06;
+                pr.life += pr.lifeLeg || 0;
+              }
               pr.hit.push(e.id);
               if ((pr.homing && pr.hit.length >= pr.maxHits) ||
                   (pr.maxPierce && pr.hit.length >= pr.maxPierce)) {
@@ -381,29 +511,7 @@ RG.proj = (function () {
             }
           }
         }
-        /* 补给箱：挡住玩家弹体并吃伤害（穿透箭可直接穿过） */
-        if (!pr.dead && game.crates && RG.crate) {
-          for (let j = 0; j < game.crates.length; j++) {
-            const c = game.crates[j];
-            if (pr.homing) continue;
-            if (c.dead || pr.hit.indexOf(c.id) >= 0) continue;
-            if (U.dist(pr.x, pr.y, c.pos.x, c.pos.y) <= c.r + pr.r) {
-              RG.combat.dealDamage(game.player, c, pr.mult, game, {
-                forceCrit: pr.forceCrit, skill: pr.isSkill, skillPower: pr.skillPower || 1,
-                color: pr.kind === 'fire' ? RG.PAL.rage : undefined
-              });
-              if (pr.kind === 'bolt' || pr.kind === 'fire' || pr.splash) {
-                explode(game, pr, c);
-                pr.dead = true;
-                break;
-              }
-              if (pr.pierce) {
-                pr.hit.push(c.id);
-                if (pr.maxPierce && pr.hit.length >= pr.maxPierce) { pr.dead = true; break; }
-              } else { pr.dead = true; break; }
-            }
-          }
-        }
+        /* 补给箱不可被攻击，也不阻挡/消耗玩家弹体；弹体直接穿过箱子 */
       } else {
         const p = game.player;
         if (!p.dead && U.dist(pr.x, pr.y, p.pos.x, p.pos.y) <= RG.CFG.playerRadius + pr.r) {
@@ -417,7 +525,7 @@ RG.proj = (function () {
 
   return {
     spawnArrow: spawnArrow, spawnBolt: spawnBolt, spawnSkillArrow: spawnSkillArrow,
-    spawnHomingArrow: spawnHomingArrow,
+    spawnHuntingArrow: spawnHuntingArrow, spawnHomingArrow: spawnHomingArrow,
     spawnEnemyShot: spawnEnemyShot, spawnEnemyProjectile: spawnEnemyProjectile,
     spawnFireball: spawnFireball, update: update,
     spawnWaveBolt: spawnWaveBolt, spawnBoomerang: spawnBoomerang

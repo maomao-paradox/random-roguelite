@@ -9,14 +9,49 @@ RG.Save = (function () {
 
   const empty = {
     bestWave: 0, bestLevel: 0, totalKills: 0, runs: 0, lastBuild: null,
-    shards: 0, unlocked: {}, sigil: null
+    shards: 0, unlocked: {}, sigil: null,
+    codex: { collectibles: {}, curses: {} },
+    banned: { collectibles: [], curses: [] }
   };
 
   function freshData() {
     return {
       bestWave: 0, bestLevel: 0, totalKills: 0, runs: 0, lastBuild: null,
-      shards: 0, unlocked: {}, sigil: null
+      shards: 0, unlocked: {}, sigil: null,
+      codex: { collectibles: {}, curses: {} },
+      banned: { collectibles: [], curses: [] }
     };
+  }
+
+  function obj(v) {
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  }
+
+  function boolMap(v) {
+    const src = obj(v);
+    const out = {};
+    Object.keys(src).forEach(function (k) {
+      if (src[k]) out[k] = true;
+    });
+    return out;
+  }
+
+  function uniqueIds(v, max) {
+    const out = [];
+    if (!Array.isArray(v)) return out;
+    v.forEach(function (id) {
+      if (typeof id === 'string' && id && out.indexOf(id) < 0 && out.length < max) out.push(id);
+    });
+    return out;
+  }
+
+  function kindKey(kind) {
+    return kind === 'curse' ? 'curses' : 'collectibles';
+  }
+
+  function knownItem(kind, id) {
+    const list = kind === 'curse' ? (RG.CURSES || []) : (RG.COLLECTIBLES || []);
+    return !!id && list.some(function (item) { return item.id === id; });
   }
 
   function normalize(raw) {
@@ -27,6 +62,31 @@ RG.Save = (function () {
     });
     data.shards = Math.max(0, Math.floor(Number(data.shards) || 0));
     data.unlocked = Object.assign({}, src.unlocked && typeof src.unlocked === 'object' ? src.unlocked : {});
+
+    /* 图鉴：每个条目首次获得后永久解锁。旧档没有图鉴时，从 lastBuild 的藏品快照回填。 */
+    const srcCodex = obj(src.codex);
+    data.codex = {
+      collectibles: boolMap(srcCodex.collectibles),
+      curses: boolMap(srcCodex.curses)
+    };
+    const lastBuild = src.lastBuild && typeof src.lastBuild === 'object' ? src.lastBuild : null;
+    if (lastBuild && Array.isArray(lastBuild.collectibles)) {
+      lastBuild.collectibles.forEach(function (item) {
+        if (item && item.id) data.codex.collectibles[item.id] = true;
+      });
+    }
+
+    /* 禁用列表各最多 3 个；旧档 / 损坏数据只保留已解锁的合法条目。 */
+    const srcBanned = obj(src.banned);
+    data.banned = {
+      collectibles: uniqueIds(srcBanned.collectibles, 3).filter(function (id) {
+        return data.codex.collectibles[id] && knownItem('collectible', id);
+      }),
+      curses: uniqueIds(srcBanned.curses, 3).filter(function (id) {
+        return data.codex.curses[id] && knownItem('curse', id);
+      })
+    };
+
     /* 旧档没有 sigil；若存档里的印记已经不存在 / 未解锁，就当作未装备 */
     if (!data.sigil || !data.unlocked[data.sigil]) data.sigil = null;
     return data;
@@ -108,13 +168,59 @@ RG.Save = (function () {
     return { ok: true, data: data };
   }
 
-  /* 清空战绩但保留局外进度：碎片与已解锁印记属于长期投入，不随“清空战绩”丢失 */
+  /* ---------- 图鉴与开局禁用 ----------
+   * 解锁口径：任意一局中获得过该藏品 / 诅咒，即永久写入图鉴。
+   * 禁用口径：只允许禁用已解锁条目，藏品与诅咒各自最多 3 个。 */
+  function unlockItem(kind, id) {
+    if (!knownItem(kind, id)) return false;
+    const data = load();
+    const key = kindKey(kind);
+    if (data.codex[key][id]) return false;
+    data.codex[key][id] = true;
+    write(data);
+    return true;
+  }
+
+  function isUnlocked(kind, id) {
+    if (!knownItem(kind, id)) return false;
+    return !!load().codex[kindKey(kind)][id];
+  }
+
+  function getBans(kind) {
+    return load().banned[kindKey(kind)].slice();
+  }
+
+  function isBanned(kind, id) {
+    return load().banned[kindKey(kind)].indexOf(id) >= 0;
+  }
+
+  function toggleBan(kind, id) {
+    if (!knownItem(kind, id)) return { ok: false, reason: 'unknown' };
+    const data = load();
+    const key = kindKey(kind);
+    if (!data.codex[key][id]) return { ok: false, reason: 'locked' };
+    const list = data.banned[key];
+    const idx = list.indexOf(id);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      write(data);
+      return { ok: true, banned: false, bans: list.slice() };
+    }
+    if (list.length >= 3) return { ok: false, reason: 'limit', bans: list.slice() };
+    list.push(id);
+    write(data);
+    return { ok: true, banned: true, bans: list.slice() };
+  }
+
+  /* 清空战绩但保留局外进度：碎片、印记、图鉴与禁用列表都属于长期投入，不随“清空战绩”丢失 */
   function clear() {
     const data = load();
     const out = freshData();
     out.shards = data.shards;
     out.unlocked = data.unlocked;
     out.sigil = data.sigil;
+    out.codex = data.codex;
+    out.banned = data.banned;
     write(out);
   }
 
@@ -148,6 +254,8 @@ RG.Save = (function () {
   return {
     load: load, record: record, clear: clear, KEY: KEY,
     shardsFor: shardsFor, unlock: unlock, selectSigil: selectSigil,
+    unlockItem: unlockItem, isUnlocked: isUnlocked, getBans: getBans,
+    isBanned: isBanned, toggleBan: toggleBan,
     loadAudio: loadAudio, saveAudio: saveAudio, AUDIO_KEY: AKEY
   };
 })();

@@ -1,4 +1,4 @@
-﻿/* =========================================================
+/* =========================================================
  * wall.js — 随机围墙：由可独立击破的单片结构组成，阻挡移动与弹体
  * 只生成直线型与 L 型；不生成曲线。每局重置时重新随机。
  * ========================================================= */
@@ -220,6 +220,170 @@ RG.wall = (function () {
     return false;
   }
 
+  function lineBlocked(x1, y1, x2, y2, radius, walls) {
+    const dist = Math.hypot(x2 - x1, y2 - y1);
+    const steps = Math.max(1, Math.ceil(dist / Math.max(8, radius * 0.5)));
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      if (blockedAt(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, radius, walls)) return true;
+    }
+    return false;
+  }
+
+  /* 粗网格 A*：只用于被墙挡住的目标，给敌人一个绕过墙端的中间路点 */
+  function findPath(sx, sy, tx, ty, radius, game) {
+    const walls = (game && game.walls) ? game.walls.filter(function (pc) { return !pc.dead; }) : [];
+    if (!walls.length) return [];
+    const r = Math.max(6, radius || 10);
+    let cell = Math.max(24, Math.min(42, Math.round((r + 8) * 1.3)));
+    const margin = Math.max(240, cell * 5);
+    const minX = Math.min(sx, tx) - margin;
+    const maxX = Math.max(sx, tx) + margin;
+    const minY = Math.min(sy, ty) - margin;
+    const maxY = Math.max(sy, ty) + margin;
+    let cols = Math.ceil((maxX - minX) / cell) + 1;
+    let rows = Math.ceil((maxY - minY) / cell) + 1;
+    while (cols * rows > 4200 && cell < 80) {
+      cell += 6;
+      cols = Math.ceil((maxX - minX) / cell) + 1;
+      rows = Math.ceil((maxY - minY) / cell) + 1;
+    }
+    if (cols * rows > 7200) return [];
+    const x0 = Math.floor(minX / cell) * cell;
+    const y0 = Math.floor(minY / cell) * cell;
+    const n = cols * rows;
+    const freeAt = function (ix, iy) {
+      if (ix < 0 || iy < 0 || ix >= cols || iy >= rows) return false;
+      return !blockedAt(x0 + ix * cell, y0 + iy * cell, r, walls);
+    };
+    const nearestFree = function (ix, iy) {
+      for (let rad = 0; rad <= 4; rad++) {
+        for (let oy = -rad; oy <= rad; oy++) {
+          for (let ox = -rad; ox <= rad; ox++) {
+            if (Math.abs(ox) !== rad && Math.abs(oy) !== rad) continue;
+            if (freeAt(ix + ox, iy + oy)) return (iy + oy) * cols + (ix + ox);
+          }
+        }
+      }
+      return -1;
+    };
+    const six = U.clamp(Math.round((sx - x0) / cell), 0, cols - 1);
+    const siy = U.clamp(Math.round((sy - y0) / cell), 0, rows - 1);
+    const gix = U.clamp(Math.round((tx - x0) / cell), 0, cols - 1);
+    const giy = U.clamp(Math.round((ty - y0) / cell), 0, rows - 1);
+    const start = nearestFree(six, siy);
+    const goal = nearestFree(gix, giy);
+    if (start < 0 || goal < 0) return [];
+    if (start === goal) return [{ x: tx, y: ty }];
+
+    const gScore = new Float32Array(n);
+    const fScore = new Float32Array(n);
+    const cameFrom = new Int32Array(n);
+    const closed = new Uint8Array(n);
+    for (let i = 0; i < n; i++) { gScore[i] = Infinity; fScore[i] = Infinity; cameFrom[i] = -1; }
+    const heap = [];
+    const push = function (node) {
+      heap.push(node);
+      let k = heap.length - 1;
+      while (k > 0) {
+        const parent = (k - 1) >> 1;
+        if (fScore[heap[parent]] <= fScore[heap[k]]) break;
+        const tmp = heap[parent]; heap[parent] = heap[k]; heap[k] = tmp;
+        k = parent;
+      }
+    };
+    const pop = function () {
+      const top = heap[0];
+      const last = heap.pop();
+      if (heap.length) {
+        heap[0] = last;
+        let k = 0;
+        while (true) {
+          let left = k * 2 + 1, right = left + 1, small = k;
+          if (left < heap.length && fScore[heap[left]] < fScore[heap[small]]) small = left;
+          if (right < heap.length && fScore[heap[right]] < fScore[heap[small]]) small = right;
+          if (small === k) break;
+          const tmp = heap[k]; heap[k] = heap[small]; heap[small] = tmp;
+          k = small;
+        }
+      }
+      return top;
+    };
+    gScore[start] = 0;
+    fScore[start] = Math.hypot(gix - six, giy - siy);
+    push(start);
+    let found = false;
+    while (heap.length) {
+      const cur = pop();
+      if (closed[cur]) continue;
+      if (cur === goal) { found = true; break; }
+      closed[cur] = 1;
+      const cx = cur % cols, cy = Math.floor(cur / cols);
+      for (let oy = -1; oy <= 1; oy++) {
+        for (let ox = -1; ox <= 1; ox++) {
+          if (!ox && !oy) continue;
+          const nx = cx + ox, ny = cy + oy;
+          if (!freeAt(nx, ny)) continue;
+          if (ox && oy && (!freeAt(cx + ox, cy) || !freeAt(cx, cy + oy))) continue;
+          const ni = ny * cols + nx;
+          if (closed[ni]) continue;
+          const step = (ox && oy) ? cell * 1.414 : cell;
+          const tentative = gScore[cur] + step;
+          if (tentative >= gScore[ni]) continue;
+          cameFrom[ni] = cur;
+          gScore[ni] = tentative;
+          fScore[ni] = tentative + Math.hypot(gix - nx, giy - ny) * cell;
+          push(ni);
+        }
+      }
+    }
+    if (!found) return [];
+    const raw = [];
+    let at = goal;
+    while (at !== -1) {
+      raw.push({ x: x0 + (at % cols) * cell, y: y0 + Math.floor(at / cols) * cell });
+      if (at === start) break;
+      at = cameFrom[at];
+    }
+    raw.reverse();
+    raw.push({ x: tx, y: ty });
+    /* 拉直路径：每次选当前点能直线到达的最远路点 */
+    const pts = [{ x: sx, y: sy }].concat(raw);
+    const out = [];
+    let cur = 0;
+    while (cur < pts.length - 1) {
+      let next = pts.length - 1;
+      while (next > cur + 1 && lineBlocked(pts[cur].x, pts[cur].y, pts[next].x, pts[next].y, r, walls)) next--;
+      out.push(pts[next]);
+      cur = next;
+    }
+    return out;
+  }
+
+  /* 敌人专用：直线被墙挡住时返回下一个绕行路点；每 0.4 秒最多重算一次 */
+  function navigate(actor, tx, ty, radius, game, dt) {
+    if (!actor || !actor.pos) return null;
+    const walls = (game && game.walls) ? game.walls.filter(function (pc) { return !pc.dead; }) : [];
+    if (!walls.length) return null;
+    const nav = actor._wallNav || (actor._wallNav = { cd: 0, tx: tx, ty: ty, path: null, i: 0 });
+    nav.cd = (nav.cd || 0) - (dt || 0.016);
+    const targetMoved = Math.abs(tx - nav.tx) + Math.abs(ty - nav.ty) > 48;
+    if (nav.cd <= 0 || targetMoved) {
+      nav.cd = 0.4;
+      nav.tx = tx; nav.ty = ty;
+      nav.path = null;
+      nav.i = 0;
+      if (!lineBlocked(actor.pos.x, actor.pos.y, tx, ty, radius, walls)) return null;
+      nav.path = findPath(actor.pos.x, actor.pos.y, tx, ty, radius, game);
+    }
+    if (!nav.path || !nav.path.length) return null;
+    while (nav.i < nav.path.length &&
+           U.dist(actor.pos.x, actor.pos.y, nav.path[nav.i].x, nav.path[nav.i].y) <= Math.max(8, radius * 0.55)) {
+      nav.i++;
+    }
+    if (nav.i >= nav.path.length) { nav.path = null; return null; }
+    return nav.path[nav.i];
+  }
   /* 普通移动：撞墙时尝试沿墙滑动，避免敌人正面顶墙后永久卡住 */
   function moveCircle(actor, dx, dy, radius, game) {
     if (!actor || !actor.pos || (!dx && !dy)) return false;
@@ -373,6 +537,7 @@ RG.wall = (function () {
     generateRun: generateRun, ensureAround: ensureAround, isClear: isClear,
     resolveCircle: resolveCircle, moveCircle: moveCircle, dashEnd: dashEnd, segmentBlocked: segmentBlocked,
     hit: hit, hitInRadius: hitInRadius, hitInLine: hitInLine, hitInCone: hitInCone,
+    findPath: findPath, navigate: navigate,
     nearest: nearest, blockProjectile: blockProjectile, update: update, active: active
   };
 })();

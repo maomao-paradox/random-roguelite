@@ -152,24 +152,25 @@ RG.pip = (function () {
     const ok = supported();
     const on = !!(win && !win.closed);
     const busy = opening || closing;
+    const en = !!(RG.i18n && RG.i18n.lang === 'en');
 
     if (b.float) {
       b.float.disabled = !ok || busy;
       b.float.classList.toggle('is-on', on);
-      b.float.title = !ok ? '当前浏览器不支持置顶小窗（需 Chrome / Edge 116+）'
-        : (on ? '退出小窗 · 回到大窗口' : '小窗模式 · 悬浮置顶');
+      b.float.title = !ok ? (en ? 'This browser does not support always-on-top PiP (Chrome / Edge 116+)' : '当前浏览器不支持置顶小窗（需 Chrome / Edge 116+）')
+        : (on ? (en ? 'Exit Miniwindow · Back to Main Window' : '退出小窗 · 回到大窗口') : (en ? 'Miniwindow · Always on Top' : '小窗模式 · 悬浮置顶'));
       b.float.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
     if (b.menu) {
       b.menu.disabled = !ok || busy;
-      b.menu.textContent = !ok ? '小窗模式（浏览器不支持）'
-        : (opening ? '正在打开小窗…' : (on ? '退出小窗' : '小窗模式'));
+      b.menu.textContent = !ok ? (en ? 'Miniwindow (unsupported browser)' : '小窗模式（浏览器不支持）')
+        : (opening ? (en ? 'Opening Miniwindow…' : '正在打开小窗…') : (on ? (en ? 'Exit Miniwindow' : '退出小窗') : (en ? 'Miniwindow' : '小窗模式')));
       b.menu.title = b.float ? b.float.title : '';
     }
     if (b.pause) {
       b.pause.disabled = !ok || busy;
-      b.pause.textContent = !ok ? '小窗不可用'
-        : (opening ? '正在打开小窗…' : (on ? '退出小窗' : '小窗继续'));
+      b.pause.textContent = !ok ? (en ? 'Miniwindow unavailable' : '小窗不可用')
+        : (opening ? (en ? 'Opening Miniwindow…' : '正在打开小窗…') : (on ? (en ? 'Exit Miniwindow' : '退出小窗') : (en ? 'Continue in Miniwindow' : '小窗继续')));
       b.pause.title = b.float ? b.float.title : '';
     }
   }

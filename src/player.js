@@ -33,9 +33,9 @@ RG.player = (function () {
         atkSpeed: cls.atkSpeed, crit: cls.crit, critDmg: cls.critDmg,
         moveSpeed: cls.moveSpeed, range: cls.range
       },
-      add: { maxHp: 0, atk: 0, defense: 0, crit: 0, critDmg: 0, atkSpeed: 0, moveSpeed: 0, range: 0, dodge: 0, lifesteal: 0, regen: 0, regenPct: 0, maxMana: 0, cdr: 0 },
+      add: { maxHp: 0, atk: 0, defense: 0, crit: 0, critDmg: 0, atkSpeed: 0, moveSpeed: 0, range: 0, dodge: 0, lifesteal: 0, regen: 0, regenPct: 0, maxMana: 0, cdr: 0, atkPct: 0, maxHpPct: 0 },
       mults: { maxHp: 1, atk: 1, moveSpeed: 1, atkSpeed: 1, range: 1, skillDmg: 1 },
-      flags: { reflect: 0, revive: 0, execute: 0, onHitSlow: 0, goldMult: 1, expMult: 1, damageTaken: 1, manaRegen: 0, reroll: 0, shieldBlock: 0, shieldArc: 0, doubleShot: 0, arcaneEcho: 0, atkPerCurse: 0, cleanseHealPct: 0, goldPerCurse: 0, maxHpPerCurse: 0, curseVeil: 0, lowHpAtk: 0, lowHpThreshold: 0.4, killAtkSpeed: 0, killAtkDuration: 4, killStackMax: 5, manaOnSkillHit: 0 },
+      flags: { reflect: 0, revive: 0, execute: 0, onHitSlow: 0, goldMult: 1, expMult: 1, damageTaken: 1, curseDamageTaken: 1, healingReceived: 1, manaRegen: 0, reroll: 0, shieldBlock: 0, shieldArc: 0, doubleShot: 0, arcaneEcho: 0, atkPerCurse: 0, atkPerCurseCurve: 0, cleanseHealPct: 0, goldPerCurse: 0, maxHpPerCurse: 0, curseVeil: 0, lowHpAtk: 0, lowHpThreshold: 0.4, killAtkSpeed: 0, killAtkDuration: 4, killStackMax: 5, manaOnSkillHit: 0 },
       stats: {},
       levelHp: 0,
       eventMaxHp: 0,
@@ -59,6 +59,7 @@ RG.player = (function () {
       guardPct: 0,
       slowTimer: 0,        // 被 Boss 酸液 / 牢笼 / 铁蒺藜减速的剩余时间
       slowPct: 0,
+      suppress: null,      // 重装统领「重力锁链」：临时压低攻速 / 移速 / 暴击
       killSpeedStacks: 0,  // 掠食本能：击杀叠层
       killSpeedTimer: 0,   // 掠食本能：叠层剩余时间
       windup: null,        // { timer, total, id, dir }：冲撞类技能的前摇
@@ -81,7 +82,7 @@ RG.player = (function () {
   }
 
   /* ---------- 15.5 属性重算 ---------- */
-  const ADD_KEYS = ['maxHp', 'atk', 'defense', 'crit', 'critDmg', 'atkSpeed', 'moveSpeed', 'range', 'dodge', 'lifesteal', 'regen', 'regenPct', 'maxMana', 'cdr'];
+  const ADD_KEYS = ['maxHp', 'atk', 'defense', 'crit', 'critDmg', 'atkSpeed', 'moveSpeed', 'range', 'dodge', 'lifesteal', 'regen', 'regenPct', 'maxMana', 'cdr', 'atkPct', 'maxHpPct'];
   const MULT_KEYS = ['maxHp', 'atk', 'moveSpeed', 'atkSpeed', 'range', 'skillDmg'];
   const SPECIAL = {
     reflect: 'reflect', reflect_add: 'reflect', revive_once: 'revive',
@@ -89,7 +90,7 @@ RG.player = (function () {
     manaRegen_add: 'manaRegen', reroll_add: 'reroll',
     shieldBlock: 'shieldBlock', shieldArc: 'shieldArc',
     doubleShot: 'doubleShot', arcaneEcho: 'arcaneEcho',
-    atkPerCurse: 'atkPerCurse', cleanseHealPct: 'cleanseHealPct',
+    atkPerCurse: 'atkPerCurse', atkPerCurseCurve: 'atkPerCurseCurve', cleanseHealPct: 'cleanseHealPct',
     goldPerCurse: 'goldPerCurse', maxHpPerCurse: 'maxHpPerCurse',
     lowHpAtk: 'lowHpAtk', lowHpThreshold: 'lowHpThreshold',
     killAtkSpeed: 'killAtkSpeed', killAtkDuration: 'killAtkDuration', killStackMax: 'killStackMax',
@@ -141,6 +142,14 @@ RG.player = (function () {
     return out;
   }
 
+  /* 百分比属性的软上限：raw 可以继续叠，但收益会逼近 cap，不会线性溢出。
+     例：cap=1.0，raw=1.0 时实际为 63.2%，raw=2.0 时 86.5%。 */
+  function softCap(raw, cap) {
+    raw = Math.max(0, raw || 0);
+    cap = Math.max(0.01, cap || 1);
+    return cap * (1 - Math.exp(-raw / cap));
+  }
+
   function recalc(p) {
     const oldMax = p.stats && p.stats.maxHp ? p.stats.maxHp : 0;
     const oldHp = p.stats && typeof p.stats.hp === 'number' ? p.stats.hp : 0;
@@ -149,7 +158,7 @@ RG.player = (function () {
     const add = {};
     ADD_KEYS.forEach(function (k) { add[k] = p.add[k] || 0; });
     const mult = { maxHp: 1, atk: 1, defense: 1, moveSpeed: 1, atkSpeed: 1, range: 1 };
-    const flags = { reflect: 0, revive: 0, execute: 0, onHitSlow: 0, goldMult: 1, expMult: 1, damageTaken: 1, manaRegen: 0, reroll: 0, skillDmg: 1, curseBless: 0, shieldBlock: 0, shieldArc: 0, doubleShot: 0, arcaneEcho: 0, atkPerCurse: 0, cleanseHealPct: 0, goldPerCurse: 0, maxHpPerCurse: 0, curseVeil: 0, lowHpAtk: 0, lowHpThreshold: 0.4, killAtkSpeed: 0, killAtkDuration: 4, killStackMax: 5, manaOnSkillHit: 0 };
+    const flags = { reflect: 0, revive: 0, execute: 0, onHitSlow: 0, goldMult: 1, expMult: 1, damageTaken: 1, curseDamageTaken: 1, healingReceived: 1, manaRegen: 0, reroll: 0, skillDmg: 1, curseBless: 0, shieldBlock: 0, shieldArc: 0, doubleShot: 0, arcaneEcho: 0, atkPerCurse: 0, atkPerCurseCurve: 0, cleanseHealPct: 0, goldPerCurse: 0, maxHpPerCurse: 0, curseVeil: 0, lowHpAtk: 0, lowHpThreshold: 0.4, killAtkSpeed: 0, killAtkDuration: 4, killStackMax: 5, manaOnSkillHit: 0 };
 
     function applyEffects(effects) {
       if (!effects) return;
@@ -172,15 +181,26 @@ RG.player = (function () {
       });
     }
 
+    /* 合成后的「命运翻转」自带翻转效果；破碎的怀表本身没有任何效果。 */
     const curseBless = p.collectibles.some(function (it) {
       return it.effects && it.effects.curseBless;
     });
     const curseVeil = p.collectibles.some(function (it) {
       return it.effects && it.effects.curseVeil;
     });
-    p.collectibles.forEach(function (it) { applyEffects(it.effects); });
+    p.collectibles.forEach(function (it) { applyEffects(effectiveCollectibleEffects(it, curseBless)); });
     p.curses.forEach(function (it) { applyEffects(effectiveCurseEffects(it, curseBless, curseVeil)); });
     p.passives.forEach(function (it) { applyEffects(effectivePassiveEffects(it, passiveLevel(p, it))); });
+    /* 对局特性「诅咒侵蚀」：每层诅咒使受到伤害 +2%、生命回复效果 -2%。
+       受伤倍率按独立乘区叠加，避免和藏品 / 诅咒的 damageTaken_mult 做加法歧义；
+       回复倍率下限 0，超过 50 层后不再产生负数治疗。 */
+    const curseBurden = RG.CFG.curseBurden || {};
+    const curseLayers = Math.max(0, p.curseStacks || 0);
+    const burdenTaken = 1 + Math.max(0, curseBurden.damageTakenPerStack || 0) * curseLayers;
+    const burdenHealing = Math.max(0, 1 - Math.max(0, curseBurden.healingPerStack || 0) * curseLayers);
+    flags.curseDamageTaken = burdenTaken;
+    flags.healingReceived = burdenHealing;
+    flags.damageTaken *= burdenTaken;
     flags.curseBless = curseBless ? 1 : 0;
     flags.curseVeil = curseVeil ? 1 : 0;
     /* 正负交换可能把反伤加成翻成负值；反伤最低为 0，避免出现负反伤 */
@@ -198,16 +218,38 @@ RG.player = (function () {
       if (se.crit) add.crit += se.crit;
       if (se.expPct) flags.expMult *= (1 + se.expPct);
     }
-    /* 咒力王冠：每拥有一层诅咒，攻击力乘区增加；诅咒净化后即时回落 */
+    /* 咒力王冠：f(n)=1+0.1×n/sqrt(1+n/300)，n 为诅咒层数；诅咒净化后即时回落。
+       曲线收益单独走 atkPerCurseCurve，不影响咒火提灯等线性按层加攻的藏品。 */
+    if (flags.atkPerCurseCurve && p.curses && p.curses.length) {
+      const crownN = p.curses.length;
+      mult.atk *= (1 + flags.atkPerCurseCurve * crownN / Math.sqrt(1 + crownN / 300));
+    }
+    /* 咒火提灯等按诅咒层数线性加攻的藏品 */
     if (flags.atkPerCurse && p.curses && p.curses.length) {
       mult.atk *= (1 + flags.atkPerCurse * p.curses.length);
+    }
+    /* 重装统领「重力压制」：临时 debuff 按独立乘区压低攻速 / 移速，并直接扣暴击点数。
+       每次 recalc 都从基础值重算，所以 debuff 到期、刷新或叠强时不会残留上一次的数值。 */
+    if (p.suppress && p.suppress.timer > 0) {
+      mult.atkSpeed *= Math.max(0.05, 1 - Math.max(0, p.suppress.attackSpeedPct || 0));
+      mult.moveSpeed *= Math.max(0.05, 1 - Math.max(0, p.suppress.moveSpeedPct || 0));
+      add.crit -= Math.max(0, p.suppress.critFlat || 0);
     }
 
     const C = RG.CFG.caps;
     const b = p.base;
 
-    const maxHp = Math.max(1, U.round((b.maxHp + add.maxHp + p.levelHp + (p.eventMaxHp || 0)) * mult.maxHp));
-    const atk = Math.max(1, U.round((b.atk + add.atk) * mult.atk));
+    /* 属性百分比走加法桶：所有属性卡先加总，再统一过软上限，最后只乘一次。
+       这样不会出现「每张百分比卡各自乘一次」的指数膨胀。 */
+    const atkPct = softCap(add.atkPct || 0, C.atkPct || 1.0);
+    const maxHpPct = softCap(add.maxHpPct || 0, C.maxHpPct || 0.8);
+
+    /* 移速总乘区单独收紧：藏品 / 被动 / 印记 / 商店仍然按现有逻辑相乘，
+       但正收益总乘区最高 1.30；负向诅咒不会被这个上限抹掉。 */
+    mult.moveSpeed = Math.min(mult.moveSpeed, C.moveSpeedMult || 1.30);
+
+    const maxHp = Math.max(1, U.round((b.maxHp + add.maxHp + p.levelHp + (p.eventMaxHp || 0)) * mult.maxHp * (1 + maxHpPct)));
+    const atk = Math.max(1, U.round((b.atk + add.atk) * mult.atk * (1 + atkPct)));
     const defense = Math.max(0, U.round((b.defense + add.defense) * mult.defense));
     const atkSpeed = U.clamp((b.atkSpeed + add.atkSpeed) * mult.atkSpeed, 0.25, C.atkSpeed);
     const crit = U.clamp(b.crit + add.crit, 0, C.crit);
@@ -217,15 +259,17 @@ RG.player = (function () {
     const dodge = U.clamp(add.dodge, 0, C.dodge);
     const lifesteal = U.clamp(add.lifesteal, 0, C.lifesteal);
     const cdr = U.clamp(add.cdr, 0, C.cdr);
-    /* 基础 / 升级再生是固定数值；诅咒的持续流失与藏品再生走最大生命百分比 */
-    const regen = Math.max(0, add.regen);
-    const regenPct = U.clamp(add.regenPct, -C.drainPct, C.regenPct);
+    /* 基础 / 升级再生是固定数值；诅咒的持续流失与藏品再生走最大生命百分比。
+       自然再生不再受藏品负面归零，吸血与治疗保持独立。 */
+    let regen = Math.max(0, add.regen);
+    let regenPct = U.clamp(add.regenPct, -C.drainPct, C.regenPct);
 
     const oldStats = p.stats;
     p.stats = {
       maxHp: maxHp, atk: atk, defense: defense, atkSpeed: atkSpeed, crit: crit,
       critDmg: critDmg, moveSpeed: moveSpeed, range: range, dodge: dodge,
-      lifesteal: lifesteal, cdr: cdr, regen: regen, regenPct: regenPct
+      lifesteal: lifesteal, cdr: cdr, regen: regen, regenPct: regenPct,
+      atkPct: atkPct, maxHpPct: maxHpPct
     };
     p.mults = mult;
     p.flags = flags;
@@ -269,42 +313,69 @@ RG.player = (function () {
     return 0;
   }
 
+  /* v50：诅咒只保留原始负面。旧数据里的正面诱饵在结算层统一过滤，
+     这样新增诅咒即使误写正向字段，也不会再给玩家白送收益。 */
+  function baseCurseEffects(item) {
+    if (!item || !item.effects) return null;
+    const out = {};
+    Object.keys(item.effects).forEach(function (k) {
+      if (k === 'curseBless') return;
+      const v = item.effects[k];
+      if (curseEffectPolarity(k, v) < 0) out[k] = v;
+    });
+    return out;
+  }
+
   function invertCurseEffect(k, v) {
     if (k.slice(-5) === '_mult') return 1 / v;
     if (k.slice(-4) === '_add') return -v;
     return v;
   }
 
-  /* 命运反转：不再区分正负面，所有诅咒都参与整条效果交换 */
   function curseSwapEnabled(item) {
     return !!(item && item.effects);
   }
 
-  /* 命运反转：所有诅咒的全部效果做正负交换，纯负面也参与。
-     无咒面纱：单独存在时丢掉原始负面；与命运反转同时存在时，
-     丢掉「原始正面翻转后变成负面」的那些效果，只保留原始负面翻转后的收益。 */
+  /* 命运翻转：只翻转诅咒的负面效果；无咒面纱单独存在时直接无视负面。
+     两者同时存在时，负面先被面纱无视，不再产生“翻转后的收益”。 */
   function effectiveCurseEffects(item, blessed, veil) {
     if (!item || !item.effects) return null;
+    const base = baseCurseEffects(item);
     const swap = !!blessed;
     const ignore = !!veil;
-    if (!swap && !ignore) return item.effects;
+    if (!swap && !ignore) return base;
+    if (ignore) return {};
+    const out = {};
+    Object.keys(base).forEach(function (k) {
+      out[k] = invertCurseEffect(k, base[k]);
+    });
+    return out;
+  }
+
+  /* 藏品纯增益：v50 起所有藏品的负向属性在结算与卡面中统一剔除。
+     该过滤同时兼容旧存档与旧数据，避免逐条漏改。 */
+  function collectibleEffectPolarity(k, v) {
+    if (k === 'collectibleBless') return 0;
+    if (k === 'noNaturalRegen') return -1;
+    if (k === 'clearCollectibles' || k === 'curseBless' || k === 'fullHeal') return 0;
+    if (k.slice(-5) === '_mult') {
+      if (k === 'damageTaken_mult') return v > 1 ? -1 : (v < 1 ? 1 : 0);
+      return v > 1 ? 1 : (v < 1 ? -1 : 0);
+    }
+    if (k.slice(-4) === '_add') return v > 0 ? 1 : (v < 0 ? -1 : 0);
+    return 0;
+  }
+
+  function effectiveCollectibleEffects(item, activeFate) {
+    if (!item || !item.effects) return null;
+    /* 隐藏效果藏品在条件未满足时完全不参与结算，卡面也只剩故事。 */
+    if (item.hidden && !activeFate) return {};
     const out = {};
     Object.keys(item.effects).forEach(function (k) {
-      if (k === 'curseBless') return;
+      if (k === 'collectibleBless') return;
       const v = item.effects[k];
-      const polarity = curseEffectPolarity(k, v);
-      if (ignore && !swap) {
-        if (polarity < 0) return;          // 单独面纱：原始负面无效
-        out[k] = v;
-        return;
-      }
-      if (swap && !ignore) {
-        out[k] = invertCurseEffect(k, v);  // 只反转：整条反极性
-        return;
-      }
-      /* 反转 + 面纱：原始正面翻转后的负面被无视，原始负面翻转后保留 */
-      if (polarity > 0) return;
-      out[k] = invertCurseEffect(k, v);
+      if (collectibleEffectPolarity(k, v) < 0) return;
+      out[k] = v;
     });
     return out;
   }
@@ -316,7 +387,9 @@ RG.player = (function () {
   }
 
   function heal(p, amount) {
-    const hp = Math.min(p.stats.maxHp, p.stats.hp + amount);
+    const healing = p.flags && typeof p.flags.healingReceived === 'number' ? p.flags.healingReceived : 1;
+    const healAmount = Math.max(0, amount || 0) * healing;
+    const hp = Math.min(p.stats.maxHp, p.stats.hp + healAmount);
     const real = hp - p.stats.hp;
     p.stats.hp = hp;
     return real;
@@ -390,10 +463,20 @@ RG.player = (function () {
       p.slowTimer = Math.max(0, p.slowTimer - dt);
       if (p.slowTimer === 0) p.slowPct = 0;
     }
+    if (p.suppress) {
+      p.suppress.timer = Math.max(0, p.suppress.timer - dt);
+      if (p.suppress.timer <= 0) {
+        p.suppress = null;
+        recalc(p);
+      }
+    }
 
     /* 生命变化：固定再生 + 最大生命百分比（负值为持续流失） */
     if (!p.dead && (p.stats.regen !== 0 || p.stats.regenPct !== 0)) {
-      const change = p.stats.regen * dt + p.stats.maxHp * p.stats.regenPct * dt;
+      const rawChange = p.stats.regen * dt + p.stats.maxHp * p.stats.regenPct * dt;
+      const healing = p.flags && typeof p.flags.healingReceived === 'number' ? p.flags.healingReceived : 1;
+      /* 生命回复效果降低只作用于正向恢复；诅咒的持续流失不被“减疗”反向削弱 */
+      const change = rawChange > 0 ? rawChange * healing : rawChange;
       p.stats.hp += change;
       if (p.stats.hp > p.stats.maxHp) {
         p.stats.hp = p.stats.maxHp;
@@ -585,6 +668,24 @@ RG.player = (function () {
     p.slowTimer = Math.max(p.slowTimer || 0, dur || 1);
   }
 
+  /* 重装统领「重力锁链」施加的临时压制。
+     多次命中不叠乘：取更强的 debuff 数值，并刷新持续时间；到期由 update 统一回收。 */
+  function applySuppression(p, cfg, source) {
+    if (!p || p.dead || !cfg) return false;
+    const prev = (p.suppress && p.suppress.timer > 0) ? p.suppress : {};
+    const duration = cfg.duration || 5;
+    p.suppress = {
+      timer: Math.max(duration, prev.timer || 0),
+      total: Math.max(duration, prev.total || 0),
+      attackSpeedPct: Math.max(prev.attackSpeedPct || 0, cfg.attackSpeedPct || 0),
+      moveSpeedPct: Math.max(prev.moveSpeedPct || 0, cfg.moveSpeedPct || 0),
+      critFlat: Math.max(prev.critFlat || 0, cfg.critFlat || 0),
+      source: source || prev.source || ''
+    };
+    recalc(p);
+    return true;
+  }
+
   function takeDamage(p, rawAtk, game, source) {
     if (p.dead || p.iframe > 0) return 0;
 
@@ -659,9 +760,9 @@ RG.player = (function () {
     roll: roll, create: create, recalc: recalc, update: update,
     autoAttack: autoAttack, meleeSwing: meleeSwing, nearestEnemy: nearestEnemy,
     takeDamage: takeDamage, heal: heal, addResource: addResource, isLowMana: isLowMana,
-    applySlow: applySlow, onGainExp: onGainExp, onKill: onKill, effectiveCurseEffects: effectiveCurseEffects,
+    applySlow: applySlow, applySuppression: applySuppression, onGainExp: onGainExp, onKill: onKill, effectiveCurseEffects: effectiveCurseEffects,
     passiveLevel: passiveLevel, passivePower: passivePower, effectivePassiveEffects: effectivePassiveEffects,
-    curseSwapEnabled: curseSwapEnabled, gainCurse: gainCurse, cleanseCurse: cleanseCurse
+    curseSwapEnabled: curseSwapEnabled, effectiveCollectibleEffects: effectiveCollectibleEffects, gainCurse: gainCurse, cleanseCurse: cleanseCurse
   };
 })();
 
@@ -675,6 +776,8 @@ RG.combat = (function () {
     if (!target || target.dead) return 0;
 
     const isSkill = !!opts.skill;
+    const element = opts.element || (isSkill ? (p._skillElement || 'physical') : 'physical');
+    const skillPower = typeof opts.skillPower === 'number' ? opts.skillPower : (p._skillPower || 1);
     /* 全局增伤：战吼等增益；技能额外吃 skillDmg、单体技能等级倍率与低法力惩罚 */
     let global = p.buff.timer > 0 ? p.buff.atkMult : 1;
     /* 战斗恍惚：低血量时提升攻击力，实时读取生命比例 */
@@ -682,10 +785,11 @@ RG.combat = (function () {
       global *= 1 + p.flags.lowHpAtk;
     }
     if (isSkill) {
-      const skillPower = typeof opts.skillPower === 'number' ? opts.skillPower : (p._skillPower || 1);
       global *= p.flags.skillDmg * skillPower;
       if (RG.player.isLowMana(p)) global *= 0.7;
     }
+    /* 元素克制：弱点 x1.25，抗性 x0.75，其余 x1；物理中立 */
+    global *= RG.elementMultiplier(target, element);
     /* 冻结目标：后续伤害提高，和眩晕时间一起由技能施加 */
     if (target.freezeTimer > 0) global *= 1 + (target.freezeDamageBonus || 0.15);
 
@@ -710,11 +814,6 @@ RG.combat = (function () {
       RG.fx.text(target.pos.x, target.pos.y - 30, '处决', RG.PAL.legend, 18, true);
     }
 
-    /* 吸血 */
-    if (p.stats.lifesteal > 0 && !opts.noLifesteal) {
-      RG.player.heal(p, dmg * p.stats.lifesteal);
-    }
-
     /* 弓箭连击层数 / 近战怒气 */
     if (p.resource.type === 'combo') { p.resource.cur = Math.min(p.resource.max, p.resource.cur + 1); p.comboTimer = RG.CFG.comboDecay; }
     if (p.resource.type === 'rage') RG.player.addResource(p, 'rage', 8);
@@ -722,17 +821,26 @@ RG.combat = (function () {
     /* 命中减速（冰霜之心） */
     if (p.flags.onHitSlow > 0 && target.applySlow) target.applySlow(p.flags.onHitSlow, 1);
 
-    RG.enemy.hit(target, dmg, game, {
-      crit: crit, color: opts.color || (crit ? RG.PAL.gold : RG.PAL.text), silent: opts.silent,
+    const elemDef = RG.ELEMENTS[element];
+    const hitColor = opts.color || (element !== 'physical' && elemDef ? elemDef.color : (crit ? RG.PAL.gold : RG.PAL.text));
+    const actualDmg = RG.enemy.hit(target, dmg, game, {
+      crit: crit, color: hitColor, silent: opts.silent,
       melee: !!opts.melee || (isSkill && p.classId === 'melee'),
-      fromX: p.pos.x, fromY: p.pos.y, attacker: p, skill: isSkill
-    });
+      fromX: p.pos.x, fromY: p.pos.y, attacker: p, skill: isSkill,
+      element: element, skillPower: skillPower
+    }) || 0;
+
+    /* 吸血：只按目标真正掉掉的血量计算，过杀部分不回血；
+       结算系数 0.5 会把面板吸血再打个对折，避免高伤技能一口吸满 */
+    if (p.stats.lifesteal > 0 && !opts.noLifesteal && actualDmg > 0) {
+      RG.player.heal(p, actualDmg * (RG.CFG.lifestealFactor || 0.5) * p.stats.lifesteal);
+    }
     /* 法力回馈：技能每命中一个敌人回复固定法力 */
     if (isSkill && p.flags.manaOnSkillHit > 0 && target !== p) {
       RG.player.addResource(p, 'mana', p.flags.manaOnSkillHit);
     }
     if (RG.enemy.damageHazards && !target.crate) RG.enemy.damageHazards(game, p, dmg);
-    return dmg;
+    return actualDmg;
   }
 
   return { dealDamage: dealDamage };

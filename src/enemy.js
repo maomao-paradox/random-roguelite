@@ -171,7 +171,10 @@ RG.enemy = (function () {
       ai: def.ai, keep: (guardDef && guardDef.keep) || def.keep || 250, defense: defense,
       attackInterval: attackInterval,
       pos: { x: 0, y: 0 }, vel: { x: 0, y: 0 },
+      weak: (skillDef && skillDef.weak) || def.weak || null,
+      resist: (skillDef && skillDef.resist) || def.resist || null,
       flash: 0, slowPct: 0, slowTimer: 0, attackTimer: 0, castTimer: 0,
+      burnTimer: 0, burnDps: 0, burnTick: 0, shockTimer: 0, shockAmt: 0,
       phase: Math.random() * Math.PI * 2, spawnT: 0.35,
       elite: opts.elite || (guardDef ? 'caravan' : null), boss: !!opts.boss, corrupt: !!opts.corrupt,
       routeElite: !!opts.routeElite, guard: !!guardDef,
@@ -343,13 +346,16 @@ RG.enemy = (function () {
     opts = opts || {};
     /* 补给箱不是敌人：走箱子的受击/击破分支，不计击杀、不掉经验 */
     if (e.crate) return RG.crate.hit(e, dmg, game, opts);
-    if (e.dead) return;
+    if (e.dead) return 0;
+    const hpBefore = Math.max(0, e.hp);
     /* 猎手印记：被标记的目标额外吃易伤 */
     if (e.markTimer > 0 && e.markAmt > 0) dmg = Math.round(dmg * (1 + e.markAmt));
+    /* 感电：下一次受伤放大，雷元素命中后施加 */
+    if (e.shockTimer > 0 && e.shockAmt > 0) dmg = Math.round(dmg * (1 + e.shockAmt));
 
     const st = e.bossState;
     if (st && st.airTimer > 0 && opts.melee) {
-      RG.fx.text(e.pos.x, e.pos.y - e.r - 18, '升空闪避', RG.PAL.mana, 13, true);
+      RG.fx.text(e.pos.x, e.pos.y - e.r - 18, RG.i18n && RG.i18n.lang === 'en' ? 'Airborne Dodge' : '升空闪避', RG.PAL.mana, 13, true);
       return 0;
     }
 
@@ -386,7 +392,7 @@ RG.enemy = (function () {
       if (e.armorPlateHp <= 0) {
         e.armorLayers -= 1;
         e.armorPlateHp = e.maxHp * (e.armorPlatePct || 0.03);
-        RG.fx.text(e.pos.x, e.pos.y - e.r - 20, '骨甲 -1', RG.PAL.text, 13, true);
+        RG.fx.text(e.pos.x, e.pos.y - e.r - 20, RG.i18n && RG.i18n.lang === 'en' ? 'Bone Armor -1' : '骨甲 -1', RG.PAL.text, 13, true);
         if (e.armorLayers <= 0) {
           e.armorTimer = 0;
           RG.fx.ring(e.pos.x, e.pos.y, e.r + 20, RG.PAL.legend);
@@ -437,9 +443,15 @@ RG.enemy = (function () {
     }
     if (opts.crit) RG.fx.shakeHit(3);
     /* 顿帧；持续中毒伤害不打断节奏 */
-    if (!opts.fromReflect && !opts.fromPoison) game.hitstop = C.hitStop;
+    if (!opts.fromReflect && !opts.fromPoison && !opts.fromBurn) game.hitstop = C.hitStop;
 
-    if (e.hp <= 0) die(e, game);
+    const applied = Math.max(0, Math.min(dmg, hpBefore));
+    if (e.hp <= 0) {
+      die(e, game);
+    } else if (applied > 0 && !opts.silent && opts.element && opts.attacker && opts.attacker === game.player) {
+      applyElementStatus(e, opts.element, opts.skillPower || 1, game);
+    }
+    return applied;
   }
 
   function die(e, game) {
@@ -534,6 +546,17 @@ RG.enemy = (function () {
           if (game.timeline.length > 60) game.timeline.shift();
         }
       }
+
+      /* 每种 Boss 击败后叠加专属诅咒，无视图鉴禁用。 */
+      const bossCurseId = RG.BOSS_CURSES && RG.BOSS_CURSES[e.type];
+      if (bossCurseId) {
+        const bossCurse = RG.reward.applyCurse(game, bossCurseId, 'boss', true);
+        if (bossCurse) {
+          RG.ui.toast('Boss 诅咒叠加：' + bossCurse.name + '（第 ' +
+            (game.player ? game.player.curseStacks : 1) + ' 层）');
+          RG.fx.text(e.pos.x, e.pos.y - e.r - 66, '诅咒：' + bossCurse.name, RG.PAL.neg, 14, true);
+        }
+      }
     }
 
     /* 堕落精英：传说保底 */
@@ -570,6 +593,37 @@ RG.enemy = (function () {
     e.freezeDamageBonus = Math.max(e.freezeDamageBonus || 0, bonus || 0.15);
   }
 
+  function applyBurn(e, dps, dur) {
+    if (!e || e.crate || e.dead) return;
+    e.burnDps = Math.max(e.burnDps || 0, dps || 0);
+    e.burnTimer = Math.max(e.burnTimer || 0, dur || 3);
+    e.burnTick = Math.min(e.burnTick || 0.5, 0.5);
+  }
+
+  function applyShock(e, pct, dur) {
+    if (!e || e.crate || e.dead) return;
+    e.shockAmt = Math.max(e.shockAmt || 0, pct || 0);
+    e.shockTimer = Math.max(e.shockTimer || 0, dur || 3);
+  }
+
+  function applyElementStatus(e, element, skillPower, game) {
+    const rules = RG.ELEMENT_RULES && RG.ELEMENT_RULES.status;
+    const st = rules && rules[element];
+    if (!st || !game || !game.player) return;
+    const p = game.player;
+    const atk = Math.max(1, p.stats.atk || 1);
+    const power = Math.max(0.5, Math.min(3, skillPower || 1));
+    if (element === 'fire') {
+      applyBurn(e, Math.max(1, Math.round(atk * st.burnPct * power)), st.burnDur);
+    } else if (element === 'frost') {
+      applySlow(e, st.slowPct, st.slowDur);
+    } else if (element === 'lightning') {
+      applyShock(e, st.shockPct, st.shockDur);
+    } else if (element === 'poison') {
+      applyPoison(e, Math.max(1, Math.round(atk * st.poisonPct * power)), st.poisonDur);
+    }
+  }
+
   /* ---------- AI ---------- */
   function updateAll(game, dt) {
     const p = game.player;
@@ -593,6 +647,16 @@ RG.enemy = (function () {
     }
     if (e.markTimer > 0) e.markTimer = Math.max(0, e.markTimer - dt);
     if (e.armorBreakTimer > 0) e.armorBreakTimer = Math.max(0, e.armorBreakTimer - dt);
+    /* 灼烧：火元素施加，每秒结算一次持续伤害 */
+    if (e.burnTimer > 0) {
+      e.burnTimer = Math.max(0, e.burnTimer - dt);
+      e.burnTick = (e.burnTick || 0.5) - dt;
+      if (e.burnTick <= 0) {
+        e.burnTick = 1;
+        if (!e.dead) hit(e, e.burnDps || 0, game, { silent: true, fromBurn: true, color: RG.ELEMENTS.fire.color });
+      }
+      if (e.burnTimer <= 0) { e.burnDps = 0; }
+    }
     /* 中毒：每秒结算一次持续伤害，不触发顿帧 */
     if (e.poisonTimer > 0) {
       e.poisonTimer = Math.max(0, e.poisonTimer - dt);
@@ -602,6 +666,11 @@ RG.enemy = (function () {
         if (!e.dead) hit(e, e.poisonDps || 0, game, { silent: true, fromPoison: true, color: RG.PAL.pos });
       }
       if (e.poisonTimer <= 0) { e.poisonDps = 0; }
+    }
+    /* 感电：易伤计时 */
+    if (e.shockTimer > 0) {
+      e.shockTimer = Math.max(0, e.shockTimer - dt);
+      if (e.shockTimer <= 0) e.shockAmt = 0;
     }
     if (e.freezeTimer > 0) {
       e.freezeTimer = Math.max(0, e.freezeTimer - dt);
@@ -629,26 +698,52 @@ RG.enemy = (function () {
     const nx = dx / d, ny = dy / d;
     const speed = e.speed * (1 - e.slowPct);
 
-    if (e.ai === 'chase') {
-      e.pos.x += nx * speed * dt;
-      e.pos.y += ny * speed * dt;
+    /* 直线被围墙挡住时，改走 A* 给出的下一个绕行路点 */
+    let mx = p.pos.x, my = p.pos.y;
+    let navWp = null;
+    if (RG.wall && RG.wall.navigate) {
+      const wp = RG.wall.navigate(e, p.pos.x, p.pos.y, e.r || 14, game, dt);
+      if (wp) { mx = wp.x; my = wp.y; navWp = wp; }
+    }
+    const mdx = mx - e.pos.x, mdy = my - e.pos.y;
+    const md = Math.hypot(mdx, mdy) || 1;
+    const mnx = mdx / md, mny = mdy / md;
+
+    if (e.ai === 'wander') {
+      /* 训练场史莱姆：绕出生点缓慢游走，不追击、不攻击 */
+      e.wanderPhase = (e.wanderPhase || 0) + dt * 0.95;
+      const hx = (typeof e.homeX === 'number') ? e.homeX : e.pos.x;
+      const hy = (typeof e.homeY === 'number') ? e.homeY : e.pos.y;
+      const wx = hx + Math.cos(e.wanderPhase) * 58;
+      const wy = hy + Math.sin(e.wanderPhase * 1.25) * 38;
+      const follow = Math.min(1, dt * 3.6);
+      e.pos.x += (wx - e.pos.x) * follow;
+      e.pos.y += (wy - e.pos.y) * follow;
+    } else if (e.ai === 'chase') {
+      e.pos.x += mnx * speed * dt;
+      e.pos.y += mny * speed * dt;
     } else if (e.ai === 'weave') {
       e.phase += dt * 3.2;
-      const px = -ny, py = nx;
-      e.pos.x += (nx * 0.75 + px * Math.sin(e.phase) * 0.65) * speed * dt;
-      e.pos.y += (ny * 0.75 + py * Math.sin(e.phase) * 0.65) * speed * dt;
+      const px = -mny, py = mnx;
+      const weaveK = navWp ? 0.2 : 0.65;
+      e.pos.x += (mnx * 0.75 + px * Math.sin(e.phase) * weaveK) * speed * dt;
+      e.pos.y += (mny * 0.75 + py * Math.sin(e.phase) * weaveK) * speed * dt;
     } else if (e.ai === 'kite') {
       const keep = e.keep;
-      if (d < keep - 40) {
-        e.pos.x -= nx * speed * dt;
-        e.pos.y -= ny * speed * dt;
+      if (navWp) {
+        /* 直线被墙挡住时，远程怪也先沿路点绕出去，不能原地隔墙保持射程 */
+        e.pos.x += mnx * speed * dt;
+        e.pos.y += mny * speed * dt;
+      } else if (d < keep - 40) {
+        e.pos.x -= mnx * speed * dt;
+        e.pos.y -= mny * speed * dt;
       } else if (d > keep + 40) {
-        e.pos.x += nx * speed * dt;
-        e.pos.y += ny * speed * dt;
+        e.pos.x += mnx * speed * dt;
+        e.pos.y += mny * speed * dt;
       } else {
         e.phase += dt * 2;
-        e.pos.x += -ny * Math.sin(e.phase) * speed * 0.5 * dt;
-        e.pos.y += nx * Math.sin(e.phase) * speed * 0.5 * dt;
+        e.pos.x += -mny * Math.sin(e.phase) * speed * 0.5 * dt;
+        e.pos.y += mnx * Math.sin(e.phase) * speed * 0.5 * dt;
       }
       /* 远程攻击 */
       if (d < game.view.h * 0.9 && e.castTimer <= 0) {
@@ -965,22 +1060,35 @@ RG.enemy = (function () {
     const d = Math.hypot(dx, dy) || 1;
     const nx = dx / d, ny = dy / d;
     const speed = e.speed * (e.hasteTimer > 0 ? (e.hasteMult || 1) : 1) * (1 - e.slowPct);
+    /* Boss 待机追击同样绕墙，技能阶段（冲锋/传送）仍走原有逻辑 */
+    let mx = p.pos.x, my = p.pos.y;
+    let navWp = null;
+    if (RG.wall && RG.wall.navigate) {
+      const wp = RG.wall.navigate(e, p.pos.x, p.pos.y, e.r || 14, game, dt);
+      if (wp) { mx = wp.x; my = wp.y; navWp = wp; }
+    }
+    const mdx = mx - e.pos.x, mdy = my - e.pos.y;
+    const md = Math.hypot(mdx, mdy) || 1;
+    const mnx = mdx / md, mny = mdy / md;
     if (e.guard && e.ai === 'kite') {
-      /* 商队弓手 / 法师保持射程，不贴脸 */
-      if (d < e.keep - 40) {
-        e.pos.x -= nx * speed * dt;
-        e.pos.y -= ny * speed * dt;
+      /* 商队弓手 / 法师保持射程，不贴脸；被墙隔开时先绕墙 */
+      if (navWp) {
+        e.pos.x += mnx * speed * dt;
+        e.pos.y += mny * speed * dt;
+      } else if (d < e.keep - 40) {
+        e.pos.x -= mnx * speed * dt;
+        e.pos.y -= mny * speed * dt;
       } else if (d > e.keep + 40) {
-        e.pos.x += nx * speed * dt;
-        e.pos.y += ny * speed * dt;
+        e.pos.x += mnx * speed * dt;
+        e.pos.y += mny * speed * dt;
       } else {
         e.phase += dt * 2;
-        e.pos.x += -ny * Math.sin(e.phase) * speed * 0.5 * dt;
-        e.pos.y += nx * Math.sin(e.phase) * speed * 0.5 * dt;
+        e.pos.x += -mny * Math.sin(e.phase) * speed * 0.5 * dt;
+        e.pos.y += mnx * Math.sin(e.phase) * speed * 0.5 * dt;
       }
     } else {
-      e.pos.x += nx * speed * dt;
-      e.pos.y += ny * speed * dt;
+      e.pos.x += mnx * speed * dt;
+      e.pos.y += mny * speed * dt;
     }
     contactAttack(e, game, p, nx, ny, d, dt, speed);
 
@@ -1011,7 +1119,7 @@ RG.enemy = (function () {
     st.lastSkill = id;
 
     RG.audio.play(sk.kind === 'summon' ? 'elite' : (sk.kind === 'charge' ? 'elite' : 'cry'));
-    RG.fx.text(e.pos.x, e.pos.y - e.r - 26, sk.label + '预警', def.color, 15, true);
+    RG.fx.text(e.pos.x, e.pos.y - e.r - 26, sk.label + (RG.i18n && RG.i18n.lang === 'en' ? ' warning' : '预警'), def.color, 15, true);
   }
 
   /* 对一个圆形区域结算 Boss 技能伤害 */
@@ -1132,6 +1240,40 @@ RG.enemy = (function () {
       RG.audio.play('explode');
       game.shake = Math.max(game.shake, 10);
       endBossSkill(e, sk.cd, 0.7);
+      return;
+    }
+
+    if (sk.kind === 'gravity') {
+      const ox = st.origin.x, oy = st.origin.y;
+      const len = sk.length || 560;
+      const ex = ox + Math.cos(st.dir) * len;
+      const ey = oy + Math.sin(st.dir) * len;
+      RG.fx.bolt(ox, oy, ex, ey, color, 0.4);
+      const hit = bossLineHit(e, game, p, ox, oy, st.dir, len, sk.width || 78, sk);
+      if (hit) {
+        /* 锁链命中：把玩家往 Boss 方向拽，打断风筝距离；拉拽受墙体阻挡 */
+        const d = U.dist(e.pos.x, e.pos.y, p.pos.x, p.pos.y) || 1;
+        const pull = Math.min(sk.pull || 150, Math.max(0, d - (e.r + RG.CFG.playerRadius + 8)));
+        if (pull > 0.5) {
+          const dx = (e.pos.x - p.pos.x) / d * pull;
+          const dy = (e.pos.y - p.pos.y) / d * pull;
+          if (RG.wall && game.walls) RG.wall.moveCircle(p, dx, dy, RG.CFG.playerRadius, game);
+          else { p.pos.x += dx; p.pos.y += dy; }
+        }
+        RG.player.applySuppression(p, sk.debuff, e.name);
+        const db = sk.debuff || {};
+        RG.fx.ring(p.pos.x, p.pos.y, 46, color);
+        RG.fx.text(p.pos.x, p.pos.y - 40, '重力压制', color, 15, true);
+        RG.ui.toast('重力压制：攻速 -' + Math.round((db.attackSpeedPct || 0) * 100) +
+          '% / 移速 -' + Math.round((db.moveSpeedPct || 0) * 100) +
+          '% / 暴击 -' + Math.round((db.critFlat || 0) * 100) +
+          '%，持续 ' + (db.duration || 5) + ' 秒');
+      } else {
+        RG.fx.text(ox + Math.cos(st.dir) * 90, oy + Math.sin(st.dir) * 90, '锁链落空', RG.PAL.sub, 13, false);
+      }
+      RG.audio.play(hit ? 'hit' : 'cry');
+      game.shake = Math.max(game.shake, hit ? 8 : 4);
+      endBossSkill(e, sk.cd || 9, 0.7);
       return;
     }
 
@@ -1345,7 +1487,7 @@ RG.enemy = (function () {
           offset: (cfg.summonRadius || e.r + 70) + U.randFloat(-12, 18), angle: a,
           skill: cfg.copy.skill, summon: { hpTriggers: [] }, phaseSplit: false
         });
-        child.name = e.name + '·分身';
+        child.name = e.name + (RG.i18n && RG.i18n.lang === 'en' ? ' · Clone' : '·分身');
       }
       RG.ui.toast(e.name + ' 召唤半血分身 ×' + n);
       RG.audio.play('elite');
@@ -1558,7 +1700,7 @@ RG.enemy = (function () {
     owner.armorTimer = cfg.dur || 0;
     owner.bossDef = owner.bossDef || {};
     owner.bossDef.boneArmor = owner.bossDef.boneArmor || { shardDrop: cfg.shardDrop || 1 };
-    RG.fx.text(owner.pos.x, owner.pos.y - owner.r - 24, '骨甲 +' + add, RG.PAL.text, 14, true);
+    RG.fx.text(owner.pos.x, owner.pos.y - owner.r - 24, (RG.i18n && RG.i18n.lang === 'en' ? 'Bone Armor +' : '骨甲 +') + add, RG.PAL.text, 14, true);
     RG.fx.ring(owner.pos.x, owner.pos.y, owner.r + 16, RG.PAL.legend);
   }
 
@@ -1611,7 +1753,7 @@ RG.enemy = (function () {
     bd.enrage = { hp: 0.3, cdScale: 0.8, attackScale: 0.8 };
     clone.bossDef = bd;
     clone.name = opts.name || (parent.name + '·幻象');
-    clone.bossTitle = '幻象';
+    clone.bossTitle = RG.i18n && RG.i18n.lang === 'en' ? 'Illusion' : '幻象';
     clone.boss = false;
     clone.phantom = !!opts.phantom;
     clone.noLoot = opts.noLoot !== false;
@@ -1647,7 +1789,7 @@ RG.enemy = (function () {
       radiusScale: cfg.radiusScale || 0.82, noLoot: true, phantom: true,
       skill: cfg.skill || 'barrage', dur: cfg.dur || 4.5, offset: e.r + 52
     });
-    clone.name = '奥术幻象';
+    clone.name = RG.i18n && RG.i18n.lang === 'en' ? 'Arcane Illusion' : '奥术幻象';
     RG.ui.toast('奥术幻象出现：会复读一次弹幕');
     return clone;
   }
@@ -1797,10 +1939,10 @@ RG.enemy = (function () {
       }
       if (h.kind === 'shard') {
         if (p && !p.dead && U.dist(h.x, h.y, p.pos.x, p.pos.y) <= 28) {
-          const heal = Math.min(p.stats.maxHp - p.stats.hp, h.amount || 10);
-          if (heal > 0) {
-            p.stats.hp += heal;
-            RG.fx.text(p.pos.x, p.pos.y - 24, '+' + heal, RG.PAL.hp, 14);
+          /* 碎片回血走统一治疗入口，受「诅咒侵蚀」的回复降低影响 */
+          const healed = RG.player.heal(p, h.amount || 10);
+          if (healed > 0) {
+            RG.fx.text(p.pos.x, p.pos.y - 24, '+' + healed, RG.PAL.hp, 14);
           }
           h.dead = true;
         }
@@ -1900,7 +2042,7 @@ RG.enemy = (function () {
     spawn: spawn, hit: hit, die: die,
     updateAll: updateAll, updateHazards: updateHazards, damageHazards: damageHazards,
     clearBossHazards: clearBossHazards,
-    applySlow: applySlow, applyArmorBreak: applyArmorBreak, applyPoison: applyPoison,
+    applySlow: applySlow, applyArmorBreak: applyArmorBreak, applyPoison: applyPoison, applyBurn: applyBurn, applyShock: applyShock,
     applyFreeze: applyFreeze, unlockedTypes: unlockedTypes, isBossWave: isBossWave,
     bossTypeForWave: bossTypeForWave, bossTypesForWave: bossTypesForWave, bossCountForWave: bossCountForWave, huntBossTypes: huntBossTypes, waveBaseCount: waveBaseCount, difficultyOf: difficultyOf, makeBossOrder: makeBossOrder
   };

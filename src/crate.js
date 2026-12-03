@@ -12,7 +12,7 @@ RG.crate = (function () {
   function build(wave) {
     const C = cfg();
     return {
-      id: U.uid('crate'), crate: true, type: 'crate', name: '补给箱',
+      id: U.uid('crate'), crate: true, type: 'crate', name: RG.i18n && RG.i18n.lang === 'en' ? 'Supply Crate' : '补给箱',
       hp: 0, maxHp: 0, defense: 0, r: C.radius,
       pos: { x: 0, y: 0 }, vel: { x: 0, y: 0 },
       flash: 0, hitTimer: 0, spawnT: 0.4, dead: false,
@@ -121,12 +121,12 @@ RG.crate = (function () {
 
     if (loot.isCurse) {
       RG.ui.toast('箱子开启：强制获得诅咒「' + loot.item.name + '」· 当前 ' + p.curseStacks + ' 层');
-      RG.fx.text(c.pos.x, c.pos.y - 30, '诅咒：' + loot.item.name, RG.PAL.neg, 15, true);
+      RG.fx.text(c.pos.x, c.pos.y - 30, (RG.i18n && RG.i18n.lang === 'en' ? 'Curse: ' : '诅咒：') + loot.item.name, RG.PAL.neg, 15, true);
     } else {
       RG.ui.toast('箱子开启：获得收藏品「' + loot.item.name + '」');
-      RG.fx.text(c.pos.x, c.pos.y - 30, '藏品：' + loot.item.name, RG.PAL.gold, 15, true);
+      RG.fx.text(c.pos.x, c.pos.y - 30, (RG.i18n && RG.i18n.lang === 'en' ? 'Collectible: ' : '藏品：') + loot.item.name, RG.PAL.gold, 15, true);
     }
-    game.timeline.push({ level: p.level, text: (loot.isCurse ? '（诅咒）' : '') + '开启补给箱 · 获得「' + loot.item.name + '」' });
+    game.timeline.push({ level: p.level, text: RG.i18n && RG.i18n.lang === 'en' ? ((loot.isCurse ? '(Curse) ' : '') + 'Opened Supply Crate · Got "' + loot.item.name + '"') : ((loot.isCurse ? '（诅咒）' : '') + '开启补给箱 · 获得「' + loot.item.name + '」') });
     if (game.timeline.length > 60) game.timeline.shift();
     return loot;
   }
