@@ -84,7 +84,9 @@ async function shot(send, name) {
 
   const route = await ev(send, `(function () {
     const g = RG.game;
-    g.wave = 8;
+    g.wave = 10;
+    g.huntRouteCheckWave = 10;
+    g.huntRouteAvailable = true;
     g.state = 'BATTLE';
     g.routeElite = false;
     RG.sim.openRoute();
@@ -108,8 +110,8 @@ async function shot(send, name) {
     };
   })()`);
   if (route.exception) throw new Error('路线脚本异常: ' + route.exception);
-  assert(route.state === 'ROUTE' && route.count === 2, '第 8 波路线面板 2 张卡');
-  assert(route.title === '精英狩猎', '第 8 波绕路卡是精英狩猎：' + route.title);
+  assert(route.state === 'ROUTE' && route.count === 2, '第 10 波路线面板 2 张卡');
+  assert(route.title === '精英狩猎', '第 10 波路线卡是精英狩猎：' + route.title);
   assert(route.desc.indexOf('2 个不同 Boss') >= 0 && route.desc.indexOf('3 个非 Boss 精英') >= 0, '路线卡写明双 Boss + 三精英');
   assert(route.desc.indexOf('×1.5') >= 0, '路线卡写明数量 / 属性 ×1.5');
   assert(!route.screenScrollX && !route.gridScrollX, '路线面板无横向溢出');
@@ -129,7 +131,7 @@ async function shot(send, name) {
     const marked = q.filter(function (x) { return x.spec && x.spec.routeElite; });
     const sub = document.querySelector('#banner .banner-sub');
     return {
-      state: g.state, wave: g.wave, total: g.waveTotal, queueLen: q.length,
+      state: g.state, wave: g.wave, total: g.waveTotal, expectedTotal: Math.max(5, Math.round(RG.enemy.waveBaseCount(g.wave, g) * RG.CFG.huntCountMult)), queueLen: q.length,
       bosses: bosses.length, elites: elites.length, marked: marked.length,
       bossTypes: bosses.map(function (x) { return x.spec.type; }),
       eliteTypes: elites.map(function (x) { return x.spec.type; }),
@@ -138,8 +140,8 @@ async function shot(send, name) {
       bannerScrollX: document.getElementById('banner').scrollWidth > document.getElementById('banner').clientWidth + 1
     };
   })()`);
-  assert(hunt.state === 'BATTLE' && hunt.wave === 9, '点击狩猎进入第 9 波');
-  assert(hunt.total === 38, '第 9 波狩猎总数 38（25 × 1.5）');
+  assert(hunt.state === 'BATTLE' && hunt.wave === 11, '点击狩猎进入第 11 波');
+  assert(hunt.total === hunt.expectedTotal, '狩猎总数应为普通波数量 ×1.5');
   assert(hunt.bosses === 2 && new Set(hunt.bossTypes).size === 2, '狩猎 2 个不同 Boss');
   assert(hunt.elites === 3, '狩猎 3 个精英');
   assert(hunt.marked === 1, '狩猎 1 只标记掉落精英');

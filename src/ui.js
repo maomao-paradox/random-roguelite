@@ -34,6 +34,7 @@ RG.ui = (function () {
    * 进入小窗时重新挂一次即可，也不会和旧监听重复执行。 */
   const staticActions = {
     'btn-start': function () { RG.api.gotoClassSelect(); },
+    'btn-load-run': function () { RG.api.loadRun(); },
     'btn-preview': function () { RG.api.openPreview('melee'); },
     'btn-preview-close': function () { RG.api.closePreview(); },
     'btn-meta': function () { RG.api.gotoMeta(); },
@@ -54,11 +55,15 @@ RG.ui = (function () {
     'btn-restart': function () { RG.api.gotoClassSelect(true); },
     'btn-to-menu': function () { RG.api.gotoMenu(); },
     'btn-resume': function () { RG.api.resume(); },
+    'btn-save-run': function () { RG.api.saveRun(); },
     'btn-pause-restart': function () { RG.api.gotoClassSelect(true); },
     'btn-pause-menu': function () { RG.api.gotoMenu(); },
     'event-back': function () { RG.api.caravanBack(); },
     'event-leave': function () { RG.api.leaveCaravan(); },
-    'btn-replace-abandon': function () { RG.api.replaceWith(null); }
+    'btn-replace-abandon': function () { RG.api.replaceWith(null); },
+    'assembly-confirm': function () { RG.api.confirmAssembly(); },
+    'assembly-cancel': function () { RG.api.cancelAssembly(); },
+    'assembly-discard': function () { RG.api.discardAssembly(); }
   };
 
   /* 直接监听 + 文档委托双保险：
@@ -89,9 +94,11 @@ RG.ui = (function () {
     dom.result = $('screen-result');
     dom.pause = $('screen-pause');
     dom.replace = $('screen-replace');
+    dom.assembly = $('screen-assembly');
     dom.preview = $('screen-preview');
     dom.previewTabs = $('preview-tabs');
     dom.previewSkills = $('preview-skills');
+    dom.previewElements = $('preview-elements');
     dom.previewStat = $('preview-stat');
     dom.previewCount = $('preview-count');
     dom.previewDetail = $('preview-detail');
@@ -164,7 +171,7 @@ RG.ui = (function () {
   /* ---------- 屏幕切换 ---------- */
   function showScreen(name) {
     currentScreen = name;
-    ['menu', 'klass', 'levelup', 'shop', 'route', 'event', 'meta', 'codex', 'preview', 'result', 'pause', 'replace'].forEach(function (k) {
+    ['menu', 'klass', 'levelup', 'shop', 'route', 'event', 'meta', 'codex', 'preview', 'result', 'pause', 'replace', 'assembly'].forEach(function (k) {
       if (dom[k]) dom[k].classList.toggle('is-open', k === name);
     });
     dom.hud.classList.toggle('is-on', name === null);
@@ -195,9 +202,33 @@ RG.ui = (function () {
     });
   }
 
+  function renderModeGrid() {
+    const grid = $('mode-grid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    const current = (RG.game && RG.game.modeId) || 'standard';
+    const en = !!(RG.i18n && RG.i18n.lang === 'en');
+    const modes = [
+      { id: 'standard', name: en ? 'Standard' : '标准模式', desc: en ? 'Normal run rules.' : '按常规规则开始。', color: '#A8B0BD' },
+      { id: 'beyond_life_death', name: en ? 'Beyond Life and Death' : '超越生死', desc: en ? 'Start with Beyond Life and Death; all Curse effects are reversed.' : '携带「超越生死」开局，只持有此藏品并翻转全部诅咒效果。', color: RG.PAL.legend }
+    ];
+    modes.forEach(function (mode) {
+      const btn = el('button', 'mode-card' + (mode.id === current ? ' is-on' : ''));
+      btn.type = 'button';
+      btn.dataset.mode = mode.id;
+      btn.setAttribute('aria-pressed', mode.id === current ? 'true' : 'false');
+      btn.style.setProperty('--d', mode.color);
+      btn.appendChild(el('span', 'mode-name', mode.name));
+      btn.appendChild(el('span', 'mode-desc', mode.desc));
+      btn.addEventListener('click', function () { RG.api.chooseMode(mode.id); });
+      grid.appendChild(btn);
+    });
+  }
+
   function renderMenu() {
     hideTip();
     renderDifficultyGrid();
+    renderModeGrid();
     const rec = RG.Save.load();
     const owned = Object.keys(rec.unlocked || {}).length;
     const meta = '命运碎片 ' + (rec.shards || 0) + ' · 印记 ' + owned + '/' + RG.SIGILS.length;
@@ -207,61 +238,143 @@ RG.ui = (function () {
       dom.recordLine.textContent = '最高波次 ' + rec.bestWave + ' · 最高等级 ' + rec.bestLevel +
         ' · 累计击杀 ' + rec.totalKills + ' · ' + meta;
     }
+    const loadBtn = $('btn-load-run');
+    if (loadBtn) {
+      const hasRun = !!(RG.Save && RG.Save.hasRun && RG.Save.hasRun());
+      loadBtn.disabled = !hasRun;
+      loadBtn.textContent = hasRun ? '读取存档' : '暂无存档';
+    }
     renderCodexPreview();
   }
 
-  /* ---------- 首页角色技能预览 ---------- */
+  /* ---------- 首页角色技能预览：3 职业 + 6 Boss 技能演示 ---------- */
   function renderPreview() {
     const g = RG.game;
     const pv = g && g.preview;
     const p = g && g.player;
     if (!pv || !p || !dom.previewTabs) return;
+    const en = !!(RG.i18n && RG.i18n.lang === 'en');
+    const t = (RG.i18n && RG.i18n.t) ? RG.i18n.t : function (s) { return s; };
 
+    /* 标签：职业在前，Boss 在后（虚线菱形标记区分） */
     dom.previewTabs.innerHTML = '';
+    function addTab(key, label, tone, title, isBoss) {
+      const tab = el('button', 'preview-tab' + (isBoss ? ' is-boss' : '') +
+        (key === pv.sourceKey ? ' is-on' : ''), label);
+      tab.type = 'button';
+      tab.dataset.cls = key;
+      tab.style.setProperty('--tone', tone);
+      tab.setAttribute('aria-pressed', key === pv.sourceKey ? 'true' : 'false');
+      tab.title = title;
+      tab.addEventListener('click', function () { RG.api.previewClass(key); });
+      dom.previewTabs.appendChild(tab);
+    }
     Object.keys(RG.CLASSES).forEach(function (id) {
       const cls = RG.CLASSES[id];
-      const tab = el('button', 'preview-tab' + (id === pv.classId ? ' is-on' : ''), cls.role || cls.name);
-      tab.type = 'button';
-      tab.dataset.cls = id;
-      tab.style.setProperty('--tone', cls.color);
-      tab.setAttribute('aria-pressed', id === pv.classId ? 'true' : 'false');
-      tab.title = cls.desc;
-      tab.addEventListener('click', function () { RG.api.previewClass(id); });
-      dom.previewTabs.appendChild(tab);
+      addTab(id, cls.role || cls.name, cls.color, cls.desc, false);
+    });
+    Object.keys(RG.BOSSES).forEach(function (id) {
+      const b = RG.BOSSES[id];
+      addTab('boss:' + id, t(b.name), b.color, t(b.title), true);
     });
 
     const st = pv.stats || {};
-    const en = !!(RG.i18n && RG.i18n.lang === 'en');
     const diff = pv.diffName || (en ? 'Normal' : '普通');
     const dummyCount = pv.dummies ? pv.dummies.length : 0;
-    setText(dom.previewStat, en
-      ? 'Wave 1 · ' + diff + ' Slime ×' + dummyCount +
-        ' · HP ' + (st.hp || 0) + ' · ATK ' + (st.atk || 0) + ' · DEF ' + (st.defense || 0) + ' · Move Speed ' + (st.speed || 0)
-      : '第 1 波 · ' + diff + '史莱姆 ×' + dummyCount +
-        ' · HP ' + (st.hp || 0) + ' · ATK ' + (st.atk || 0) + ' · DEF ' + (st.defense || 0) + ' · 移速 ' + (st.speed || 0));
+    if (pv.bossId) {
+      const b = RG.BOSSES[pv.bossId];
+      setText(dom.previewStat, en
+        ? t(b.name) + ' · ' + b.skillIds.length + ' skills · ' + dummyCount + ' Slime dummies' +
+          ' · HP ' + (st.hp || 0) + ' · ATK ' + (st.atk || 0) + ' · DEF ' + (st.defense || 0) + ' · Move Speed ' + (st.speed || 0)
+        : t(b.name) + ' · ' + b.skillIds.length + ' 个技能 · ' + dummyCount + ' 只史莱姆靶子' +
+          ' · HP ' + (st.hp || 0) + ' · ATK ' + (st.atk || 0) + ' · DEF ' + (st.defense || 0) + ' · 移速 ' + (st.speed || 0));
+    } else {
+      setText(dom.previewStat, en
+        ? 'Wave 1 · ' + diff + ' Slime ×' + dummyCount +
+          ' · HP ' + (st.hp || 0) + ' · ATK ' + (st.atk || 0) + ' · DEF ' + (st.defense || 0) + ' · Move Speed ' + (st.speed || 0)
+        : '第 1 波 · ' + diff + '史莱姆 ×' + dummyCount +
+          ' · HP ' + (st.hp || 0) + ' · ATK ' + (st.atk || 0) + ' · DEF ' + (st.defense || 0) + ' · 移速 ' + (st.speed || 0));
+    }
     setText(dom.previewCount, (en ? 'Slimes ' : '史莱姆 ') + dummyCount + ' / ' + dummyCount);
 
     dom.previewSkills.innerHTML = '';
-    const skills = RG.SKILLS.filter(function (s) { return s.cls === pv.classId; });
     const cards = [];
-    let selected = null;
-
-    function setDetail(def) {
-      if (!def) { setText(dom.previewDetail, ''); return; }
-      const en = !!(RG.i18n && RG.i18n.lang === 'en');
-      const kind = def.type === 'passive' ? (en ? 'Passive' : '被动') : (en ? 'Active' : '主动');
-      const tail = def.type === 'passive' ? '' : (' · ' + def.cost + ' ' + p.resource.name + ' · CD ' + def.cd + 's');
-      setText(dom.previewDetail, kind + ' · ' + def.name + tail + (en ? ': ' : '：') + def.desc);
-    }
-    function select(def) {
-      selected = def;
-      cards.forEach(function (pair) {
-        pair[0].classList.toggle('is-on', pair[1].id === def.id);
-        pair[0].setAttribute('aria-pressed', pair[1].id === def.id ? 'true' : 'false');
+    function renderAffinityOptions(def) {
+      if (!dom.previewElements) return;
+      dom.previewElements.innerHTML = '';
+      if (!def || def.type !== 'active') return;
+      const current = pv.elementId || 'physical';
+      const names = en
+        ? { physical: 'None', fire: 'Fire', frost: 'Frost', lightning: 'Lightning', poison: 'Poison', wind: 'Wind', curse: 'Curse' }
+        : { physical: '无派系', fire: '火', frost: '冰', lightning: '雷', poison: '毒', wind: '风', curse: '咒' };
+      dom.previewElements.appendChild(el('span', 'preview-element-label', en ? 'Affinity' : '元素派系'));
+      ['physical'].concat(RG.ELEMENT_AFFINITY_ORDER).forEach(function (id) {
+        const element = RG.ELEMENTS[id];
+        const option = el('button', 'preview-element' + (id === current ? ' is-on' : ''),
+          (element ? element.icon : '—') + ' ' + names[id]);
+        option.type = 'button';
+        option.dataset.element = id;
+        option.style.setProperty('--tone', element ? element.color : 'var(--sub)');
+        option.setAttribute('aria-pressed', id === current ? 'true' : 'false');
+        option.addEventListener('click', function () {
+          RG.api.previewAffinity(id === 'physical' ? null : id);
+          renderPreview();
+        });
+        dom.previewElements.appendChild(option);
       });
-      setDetail(def);
+    }
+    function clearDetail() {
+      setText(dom.previewDetail, '');
+      if (dom.previewElements) dom.previewElements.innerHTML = '';
+    }
+    function select(id, def) {
+      cards.forEach(function (triple) {
+        triple[0].classList.toggle('is-on', triple[1] === id);
+        triple[0].setAttribute('aria-pressed', triple[1] === id ? 'true' : 'false');
+        if (triple[1] === id) setText(dom.previewDetail, triple[2]);
+      });
+      renderAffinityOptions(def);
     }
 
+    if (pv.bossId) {
+      /* Boss 技能卡：点击立即重建临时施法者并演示该技能 */
+      const boss = RG.BOSSES[pv.bossId];
+      boss.skillIds.forEach(function (sid) {
+        const sk = boss.skills[sid];
+        if (!sk) return;
+        const card = el('button', 'preview-skill');
+        card.type = 'button';
+        card.dataset.skill = sid;
+        card.dataset.bossSkill = sid;
+        card.style.setProperty('--r', boss.color);
+        card.setAttribute('aria-pressed', 'false');
+        card.title = t(boss.name) + ' · ' + t(sk.label);
+        const icon = el('span', 'preview-skill-icon', t(boss.name).charAt(0));
+        const name = el('span', 'preview-skill-name', t(sk.label));
+        const meta = el('span', 'preview-skill-meta',
+          (en ? 'Tell ' : '预警 ') + (sk.telegraph || 0) + 's · CD ' + (sk.cd || 0) + 's');
+        card.appendChild(icon);
+        card.appendChild(name);
+        card.appendChild(meta);
+        const detail = (en ? 'Boss · ' : '首领 · ') + t(boss.name) + ' · ' + t(sk.label) +
+          ' · ' + (en ? 'Tell ' : '预警 ') + (sk.telegraph || 0) + 's · CD ' + (sk.cd || 0) + 's' +
+          (sk.radius ? ' · ' + (en ? 'Radius ' : '范围 ') + sk.radius : '') +
+          (sk.mult ? ' · ' + (en ? 'Power ' : '倍率 ') + sk.mult : '') +
+          (en ? ': click to demo' : '：点击演示');
+        card.addEventListener('click', function () {
+          RG.api.previewBossSkill(pv.bossId, sid);
+          select(sid);
+        });
+        dom.previewSkills.appendChild(card);
+        cards.push([card, sid, detail]);
+      });
+      const wanted = (pv.selectedSkill && boss.skills[pv.selectedSkill]) ? pv.selectedSkill : boss.skillIds[0];
+      if (wanted) select(wanted, null);
+      else clearDetail();
+      return;
+    }
+
+    const skills = RG.SKILLS.filter(function (s) { return s.cls === pv.classId; });
     skills.forEach(function (def) {
       const rarity = (RG.RARITY[def.rarity] || RG.RARITY.common);
       const card = el('button', 'preview-skill' + (def.type === 'passive' ? ' is-passive' : ''));
@@ -277,26 +390,30 @@ RG.ui = (function () {
       card.appendChild(icon);
       card.appendChild(name);
       card.appendChild(meta);
+      const kind = def.type === 'passive' ? (en ? 'Passive' : '被动') : (en ? 'Active' : '主动');
+      const tail = def.type === 'passive' ? '' : (' · ' + def.cost + ' ' + p.resource.name + ' · CD ' + def.cd + 's');
+      const detail = kind + ' · ' + def.name + tail + (en ? ': ' : '：') + def.desc;
       card.addEventListener('click', function () {
         if (def.type === 'active') RG.api.previewSkill(def.id);
         else RG.api.previewPickSkill(def.id);
-        select(def);
+        select(def.id, def);
       });
       dom.previewSkills.appendChild(card);
-      cards.push([card, def]);
+      cards.push([card, def.id, detail]);
     });
 
     const wanted = skills.filter(function (s) { return s.id === pv.selectedSkill; })[0] ||
       skills.filter(function (s) { return s.type === 'active'; })[0] || skills[0];
-    if (wanted) select(wanted);
-    else setDetail(null);
+    if (wanted) select(wanted.id, wanted);
+    else clearDetail();
   }
 
   function syncPreview(gameArg) {
     const g = gameArg || RG.game;
     const pv = g && g.preview;
     if (!pv || !dom.previewCount) return;
-    const alive = (g.enemies || []).filter(function (e) { return !e.dead; }).length;
+    /* 临时 Boss 施法者是技能来源，不计入史莱姆靶子存活数 */
+    const alive = (g.enemies || []).filter(function (e) { return !e.dead && !e.previewCaster; }).length;
     setText(dom.previewCount, '史莱姆 ' + alive + ' / ' + (pv.dummies ? pv.dummies.length : 0));
   }
   /* ---------- 图鉴：主菜单预览 ---------- */
@@ -323,6 +440,171 @@ RG.ui = (function () {
       total: list.length,
       unlocked: list.filter(function (item) { return !!rec.codex[key][item.id]; }).length
     };
+  }
+
+  function renderAssembly(game) {
+      const ctx = game.pendingAssembly;
+      if (!ctx) return;
+      const p = game.player;
+      setText($('assembly-title'), ctx.pandora ? '潘多拉卷轴' : '技能卷轴拼装');
+      if (ctx.targetType === 'passive') setText($('assembly-title'), ctx.pandora ? '潘多拉被动卷轴' : '被动技能卷轴');
+      setText($('assembly-note'), ctx.targetSlot >= 0 ? '重铸：每个词条池保留一个原技能词条继承位' : '逐池随机三选一；选择后不可反悔');
+
+      const slotList = $('assembly-slot-list');
+      slotList.innerHTML = '';
+      if (ctx.targetType === 'passive') {
+        if (!p.passives || p.passives.length === 0) {
+          const empty = el('button', 'assembly-slot is-empty' + (ctx.targetSlot < 0 ? ' is-selected' : ''),
+            '新建被动槽');
+          empty.addEventListener('click', function () {
+            ctx.targetSlot = -1;
+            ctx.target = null;
+            ctx.selections = {};
+            ctx.candidates = {};
+            RG.Assembly.PASSIVE_POOLS.forEach(function (pool) {
+              ctx.candidates[pool.id] = RG.Assembly.makePassiveCandidates(null, pool.id);
+            });
+            ctx.choiceIndex = 0;
+            ctx.stage = 'choice';
+            ctx.poolOrder = U.shuffle(RG.Assembly.PASSIVE_POOLS.map(function (pool) { return pool.id; }));
+            renderAssembly(game);
+          });
+          slotList.appendChild(empty);
+        } else {
+          p.passives.forEach(function (def, i) {
+            const slot = el('button', 'assembly-slot' + (ctx.targetSlot === i ? ' is-selected' : ''),
+              '被动槽 · ' + def.name + (def.reforged ? ' [重铸]' : ''));
+            slot.addEventListener('click', function () {
+              ctx.targetSlot = i;
+              ctx.target = { def: def };
+              ctx.candidates = {};
+              RG.Assembly.PASSIVE_POOLS.forEach(function (pool) {
+                ctx.candidates[pool.id] = RG.Assembly.makePassiveCandidates(def, pool.id);
+              });
+              ctx.selections = {};
+              ctx.choiceIndex = 0;
+              ctx.stage = 'choice';
+              ctx.poolOrder = U.shuffle(RG.Assembly.PASSIVE_POOLS.map(function (pool) { return pool.id; }));
+              renderAssembly(game);
+            });
+            slotList.appendChild(slot);
+          });
+        }
+      } else {
+      if (p.skills.length < 3) {
+        const empty = el('button', 'assembly-slot is-empty' + (ctx.targetSlot < 0 ? ' is-selected' : ''), '新建技能槽');
+        empty.addEventListener('click', function () {
+          ctx.targetSlot = -1;
+          ctx.target = null;
+          ctx.selections = {};
+          ctx.candidates = {};
+          RG.Assembly.POOLS.forEach(function (pool) {
+            ctx.candidates[pool.id] = RG.Assembly.makeCandidates(null, pool.id);
+          });
+          ctx.candidates && Object.keys(ctx.candidates).forEach(function (pool) {
+            ctx.selections[pool] = ctx.candidates[pool][0];
+          });
+          renderAssembly(game);
+        });
+        slotList.appendChild(empty);
+      }
+      p.skills.forEach(function (s, i) {
+        const slot = el('button', 'assembly-slot' + (ctx.targetSlot === i ? ' is-selected' : ''),
+          (['J', 'K', 'L'][i] || '') + ' ' + s.def.name + (s.def.reforged ? ' [重铸]' : ''));
+        slot.addEventListener('click', function () {
+          ctx.targetSlot = i;
+          ctx.target = s;
+          ctx.candidates = {};
+          RG.Assembly.POOLS.forEach(function (pool) { ctx.candidates[pool.id] = RG.Assembly.makeCandidates(s.def, pool.id); });
+          ctx.selections = {};
+          ctx.choiceIndex = 0;
+          ctx.stage = 'choice';
+          ctx.poolOrder = U.shuffle(RG.Assembly.POOLS.map(function (pool) { return pool.id; }));
+          renderAssembly(game);
+        });
+        slotList.appendChild(slot);
+      });
+      }
+
+      if (!ctx.candidates) ctx.candidates = {};
+      const pools = ctx.targetType === 'passive' ? RG.Assembly.PASSIVE_POOLS : RG.Assembly.POOLS;
+      pools.forEach(function (pool) {
+        if (!ctx.candidates[pool.id]) {
+          ctx.candidates[pool.id] = ctx.targetType === 'passive'
+            ? RG.Assembly.makePassiveCandidates(ctx.target && ctx.target.def, pool.id)
+            : RG.Assembly.makeCandidates(ctx.target && ctx.target.def, pool.id);
+        }
+      });
+
+      const poolsNode = $('assembly-pools');
+      poolsNode.innerHTML = '';
+      if (ctx.stage === 'choice') {
+          const poolId = ctx.poolOrder[ctx.choiceIndex];
+          const pool = pools.filter(function (p) { return p.id === poolId; })[0] ||
+            (poolId === 'start_event' ? { id: poolId, name: '开始事件', icon: '始' } :
+             poolId === 'end_event' ? { id: poolId, name: '结束事件', icon: '终' } : null);
+          if (!pool) {
+            ctx.choiceIndex = ctx.poolOrder.length;
+            ctx.stage = ctx.target ? 'choice_done' : 'name';
+            return;
+          }
+          setText($('assembly-note'), '第 ' + (ctx.choiceIndex + 1) + ' / ' + ctx.poolOrder.length + ' 类型 · ' + pool.name);
+          const box = el('section', 'assembly-pool');
+          box.appendChild(el('h5', '', pool.icon + ' ' + pool.name));
+          const options = el('div', 'assembly-options');
+          ctx.candidates[poolId].forEach(function (candidate) {
+            const option = el('button', 'assembly-option',
+              candidate.name + (candidate.inherited ? ' · 原词条继承' : '') + ' · ' + (RG.RARITY[candidate.rarity].label || candidate.rarity));
+            option.dataset.rarity = candidate.rarity;
+            option.addEventListener('click', function () {
+              RG.api.chooseAssemblyCandidate(poolId, candidate.id);
+            });
+            options.appendChild(option);
+          });
+          box.appendChild(options);
+          poolsNode.appendChild(box);
+          poolsNode.appendChild(el('p', 'assembly-selected-count', '已选词条：' + ctx.choiceIndex + ' / ' + ctx.poolOrder.length));
+      } else if (ctx.stage === 'name') {
+          setText($('assembly-note'), ctx.pandora ? '潘多拉成品已生成，请输入技能名称' : '全部词条已选择，请输入新技能名称');
+          const nameBox = el('div', 'assembly-pool');
+          nameBox.appendChild(el('h5', '', '技能名称'));
+          const input = rootDoc().createElement('input');
+          input.className = 'assembly-name-input';
+          input.maxLength = 16;
+          input.placeholder = '最多 16 个字符';
+          input.value = ctx.name || '';
+          input.addEventListener('input', function () { ctx.name = input.value; });
+          nameBox.appendChild(input);
+          poolsNode.appendChild(nameBox);
+      } else if (ctx.stage === 'choice_done') {
+          poolsNode.appendChild(el('p', 'assembly-selected-count', '重铸选择已完成'));
+      }
+
+      let preview;
+      if (ctx.targetType === 'passive') {
+        preview = ctx.generated || RG.Assembly.buildPassiveInstance(ctx.selections, ctx.pandora);
+      } else {
+        const base = ctx.target ? ctx.target.def : ctx.baseDef;
+        preview = RG.Assembly.buildInstance(base, ctx.selections, ctx.pandora);
+      }
+      const card = $('assembly-preview-card');
+      card.innerHTML = '';
+      card.appendChild(el('strong', '', preview.def.name + (ctx.target ? ' [重铸]' : '')));
+      card.appendChild(el('p', '', preview.def.desc || '由基础技能与词条组合'));
+      const affixes = el('div', 'assembly-affix-list');
+      Object.keys(preview.def.affixes).forEach(function (pool) {
+        const c = preview.def.affixes[pool];
+        const poolDef = pools.filter(function (p) { return p.id === pool; })[0];
+        affixes.appendChild(el('span', 'assembly-affix', (poolDef ? poolDef.name : pool) + ' · ' + c.id));
+      });
+      card.appendChild(affixes);
+      if (preview.def.derived) {
+        card.appendChild(el('p', '', '高级词条 ' + preview.def.derived.rareCount +
+          ' · 伤害 ×' + preview.def.derived.damageScale.toFixed(2) +
+          ' · 冷却 ×' + preview.def.derived.cooldownScale.toFixed(2) +
+          ' · 消耗 ×' + preview.def.derived.costScale.toFixed(2)));
+      }
+      setText($('assembly-budget'), '强度预算：' + preview.def.budget + ' / 100');
   }
 
   function renderCodexPreview() {
@@ -531,7 +813,7 @@ RG.ui = (function () {
         slot.appendChild(el('span', 'skill-key', keys[i]));
         if (s) {
           slot.appendChild(el('span', 'skill-icon', s.def.icon));
-          slot.appendChild(el('span', 'skill-name', s.def.name));
+          slot.appendChild(el('span', 'skill-name', s.def.name + (s.def.reforged ? ' [重铸]' : '')));
           slot.appendChild(el('span', 'skill-lv', 'Lv.' + (s.lv || 1)));
           const mask = el('div', 'skill-cd');
           slot.appendChild(mask);
@@ -583,7 +865,8 @@ RG.ui = (function () {
     setText(dom.resText, Math.floor(p.resource.cur) + ' / ' + Math.round(p.resource.max));
 
     /* 收藏品横排（超过 8 折叠） */
-    const sig = p.collectibles.map(function (c) { return c.id; }).join(',') + '#' + p.curseStacks;
+    const affinityId = p.elementAffinity && p.elementAffinity.id;
+    const sig = p.collectibles.map(function (c) { return c.id; }).join(',') + '#' + p.curseStacks + '#' + (affinityId || '');
     if (cache.collectSig !== sig) {
       cache.collectSig = sig;
       dom.collectStrip.innerHTML = '';
@@ -597,11 +880,28 @@ RG.ui = (function () {
       if (p.collectibles.length > 8) {
         dom.collectStrip.appendChild(el('span', 'collect-more', '+' + (p.collectibles.length - 8)));
       }
+      if (affinityId && RG.ELEMENTS[affinityId]) {
+        const affinityChip = el('span', 'collect-chip element-affinity-chip', RG.ELEMENTS[affinityId].icon);
+        affinityChip.style.setProperty('--r', RG.ELEMENTS[affinityId].color);
+        dom.collectStrip.appendChild(affinityChip);
+      }
       dom.curseBadge.classList.toggle('is-on', p.curseStacks > 0);
       setText(dom.curseNum, '×' + p.curseStacks);
       dom.curseBadge.title = p.curseStacks
-        ? '诅咒侵蚀：受伤 +' + pct(p.flags.curseDamageTaken - 1) + ' / 生命回复 -' + pct(1 - p.flags.healingReceived) + '（每层 +2% / -2%）'
+        ? '诅咒侵蚀：' + curseBurdenText(p) + (p.flags.curseBless
+          ? '（反转后每层受伤 -2% / 回复 +2%）'
+          : '（每层受伤 +2% / 回复 -2%）')
         : '暂无诅咒';
+    }
+    if (affinityId && RG.ELEMENTS[affinityId]) {
+      const affinityChip = dom.collectStrip.querySelector('.element-affinity-chip');
+      if (affinityChip) {
+        const name = RG.ELEMENTS[affinityId].name;
+        const wind = affinityId === 'wind' && p.elementWind && p.elementWind.timer > 0
+          ? ' · ' + p.elementWind.timer.toFixed(1) + 's'
+          : '';
+        affinityChip.title = (RG.i18n ? RG.i18n.t('持有派系') : '持有派系') + '：' + name + wind;
+      }
     }
 
     /* 重装统领的重力压制：HUD 常驻倒计时，避免只靠一次 toast 错过 */
@@ -661,8 +961,7 @@ RG.ui = (function () {
     if (p.lockedCard) {
       note.textContent = '已锁定：' + p.lockedCard.name + '（下次仍会出现）';
     } else if (p.curseStacks >= 3) {
-      note.textContent = '诅咒层数 ' + p.curseStacks + ' · 堕落精英已进入刷新池 · 受伤 +' +
-        pct(p.flags.curseDamageTaken - 1) + ' / 回复 -' + pct(1 - p.flags.healingReceived);
+      note.textContent = '诅咒层数 ' + p.curseStacks + ' · 堕落精英已进入刷新池 · ' + curseBurdenText(p);
     } else if (!p.skills.length) {
       note.textContent = '开局只有普攻 · 升级三选一只出属性与技能，藏品 / 诅咒来自波间事件';
     } else {
@@ -756,6 +1055,12 @@ RG.ui = (function () {
 
   function pct(v) { return Math.round((v || 0) * 100) + '%'; }
   function pct1(v) { return (Math.round((v || 0) * 1000) / 10) + '%'; }
+  function curseBurdenText(p) {
+    const taken = p.flags.curseDamageTaken - 1;
+    const healing = p.flags.healingReceived - 1;
+    return '受伤 ' + (taken >= 0 ? '+' : '-') + pct(Math.abs(taken)) +
+      ' / 回复 ' + (healing >= 0 ? '+' : '-') + pct(Math.abs(healing));
+  }
   function regenText(p) {
     const parts = [];
     const healing = p.flags && typeof p.flags.healingReceived === 'number' ? p.flags.healingReceived : 1;
@@ -804,7 +1109,8 @@ RG.ui = (function () {
         ['反伤', pct(p.flags.reflect), ''],
         ['技能增伤', '×' + p.flags.skillDmg.toFixed(2), ''],
         ['受伤倍率', '×' + p.flags.damageTaken.toFixed(2), p.flags.damageTaken > 1 ? 'is-bad' : ''],
-        ['诅咒侵蚀', p.curseStacks ? '受伤 +' + pct(p.flags.curseDamageTaken - 1) + ' / 回复 -' + pct(1 - p.flags.healingReceived) : '—', p.curseStacks ? 'is-bad' : ''],
+        ['诅咒侵蚀', p.curseStacks ? curseBurdenText(p) : '—',
+          p.curseStacks && (p.flags.curseDamageTaken > 1 || p.flags.healingReceived < 1) ? 'is-bad' : ''],
         ['生命回复', '×' + p.flags.healingReceived.toFixed(2), p.flags.healingReceived < 1 ? 'is-bad' : ''],
         ['生命/秒', regenText(p), p.stats.regenPct < 0 ? 'is-bad' : ''],
         ['金币加成', '×' + (p.flags.goldMult || 1).toFixed(2), ''],
@@ -823,6 +1129,20 @@ RG.ui = (function () {
     if (skills) {
       skills.innerHTML = '';
       const keys = ['J', 'K', 'L'];
+      if (p.elementAffinity && RG.ELEMENTS[p.elementAffinity.id]) {
+        const element = RG.ELEMENTS[p.elementAffinity.id];
+        const affinityRow = el('div', 'pause-skill is-affinity');
+        affinityRow.style.setProperty('--r', element.color);
+        affinityRow.appendChild(el('span', 'pause-key', '素'));
+        affinityRow.appendChild(el('span', 'pause-icon', element.icon));
+        affinityRow.appendChild(el('span', 'pause-skill-name', element.name + (RG.i18n && RG.i18n.lang === 'en' ? ' Affinity' : '派系')));
+        affinityRow.appendChild(el('span', 'pause-skill-meta',
+          (RG.i18n && RG.i18n.lang === 'en' ? 'Applied to basic attacks and skills · ' : '普通攻击与技能命中生效 · ') +
+          (p.elementAffinity.source === 'event'
+            ? (RG.i18n && RG.i18n.lang === 'en' ? 'Event' : '事件')
+            : (p.elementAffinity.source || ''))));
+        skills.appendChild(affinityRow);
+      }
       p.skills.forEach(function (s, i) {
         const row = el('div', 'pause-skill');
         const rarity = RG.RARITY[s.def.rarity] || RG.RARITY.common;
@@ -833,7 +1153,7 @@ RG.ui = (function () {
         const cdText = Math.round(cd * 10) / 10;
         row.appendChild(el('span', 'pause-key', keys[i] || '·'));
         row.appendChild(el('span', 'pause-icon', s.def.icon));
-        row.appendChild(el('span', 'pause-skill-name', s.def.name));
+        row.appendChild(el('span', 'pause-skill-name', s.def.name + (s.def.reforged ? ' [重铸]' : '')));
         const grow = RG.skill.growthText(s);
         row.appendChild(el('span', 'pause-skill-meta', '元素 ' + RG.ELEMENTS[RG.elementOfSkill(s.def)].name +
           ' · Lv.' + lv + ' / ' + RG.skill.MAX_LV + (grow ? ' · ' + grow : '') + ' · CD ' + cdText + 's · ' + resNameOf(s.def) + ' ' + s.def.cost));
@@ -1053,6 +1373,8 @@ RG.ui = (function () {
       const goldNeed = (opt.cost && opt.cost.gold) || opt.requiresGold || 0;
       const needGold = goldNeed > 0 && game.player.gold < goldNeed;
       const noGoods = !!opt.requiresCollectible && (!game.player.collectibles || !game.player.collectibles.length);
+      const noCurse = !!opt.requiresCurse && (!game.player.curses || !game.player.curses.length);
+      const noCursePool = !!(opt.effect && opt.effect.grantRandomCurse) && RG.reward.curseStock().length === 0;
       const collectionFull = !!(opt.effect && opt.effect.caravanBuy) &&
         RG.reward.collectibleStock(game.player, { wave: game.wave, source: 'caravan' }).length === 0;
       const sold = !!opt.sold;
@@ -1077,10 +1399,13 @@ RG.ui = (function () {
       if (risk) card.appendChild(el('p', 'event-risk', '风险：' + risk));
 
       if (!usable && !sold) {
-        const blocked = needSkill ? '需要至少 1 个主动技能'
-          : (needGold ? '金币不足（需 ' + goldNeed + '）'
-            : (noGoods ? '暂无可出售藏品'
-              : (collectionFull ? '藏品已集齐' : '资源不足')));
+        let blocked = '资源不足';
+        if (needSkill) blocked = '需要至少 1 个主动技能';
+        else if (needGold) blocked = '金币不足（需 ' + goldNeed + '）';
+        else if (noGoods) blocked = '暂无可出售藏品';
+        else if (noCursePool) blocked = '没有可获得的诅咒：所有诅咒均已禁用';
+        else if (noCurse) blocked = '当前没有诅咒可净化';
+        else if (collectionFull) blocked = '藏品已集齐';
         card.appendChild(el('span', 'event-blocked', blocked));
       }
       card.addEventListener('click', function () { if (usable) RG.api.chooseEvent(idx); });
@@ -1263,7 +1588,7 @@ RG.ui = (function () {
     renderRoute: renderRoute, renderEvent: renderEvent, renderMeta: renderMeta,
     renderResult: renderResult, renderReplace: renderReplace, renderPause: renderPause,
     renderCodex: renderCodex, renderCodexPreview: renderCodexPreview,
-    renderPreview: renderPreview, syncPreview: syncPreview,
+    renderPreview: renderPreview, syncPreview: syncPreview, renderAssembly: renderAssembly,
     toast: toast, banner: banner, hideTip: hideTip, screen: screen, buildCard: buildCard,
     bindWindow: bindWindow
   };

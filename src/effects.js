@@ -334,15 +334,75 @@ window.RG = window.RG || {};
     }
     ctx.restore();
   }
+  function drawGuardFace(x, y, dir, radius, color, alpha) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(dir);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, radius, -Math.PI / 2, Math.PI / 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = Math.min(1, alpha + 0.6);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, -Math.PI / 2, Math.PI / 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+  function drawGuardArrows(x, y, dir, start, color, alpha) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(dir);
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 3; i++) {
+      const ax = start + i * 44;
+      ctx.beginPath();
+      ctx.moveTo(ax, -8);
+      ctx.lineTo(ax + 10, 0);
+      ctx.lineTo(ax, 8);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawGuardBadge(x, y, color, text) {
+    const width = Math.max(120, text.length * 11 + 16);
+    ctx.save();
+    ctx.globalAlpha = 0.92;
+    ctx.fillStyle = 'rgba(15,17,21,0.9)';
+    ctx.fillRect(x - width / 2, y - 9, width, 18);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(x - width / 2, y - 9, width, 18);
+    ctx.fillStyle = '#F9FAFB';
+    ctx.font = '700 10px "Noto Sans SC","Microsoft YaHei",sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x, y);
+    ctx.restore();
+  }
   function drawBossWarnings(sx, sy, left, top) {
     game.enemies.forEach(function (e) {
       const st = e.bossState;
-      if (!st || st.phase !== 'telegraph' || !st.cur) return;
+      if (!st) return;
       const def = e.bossDef || RG.BOSSES.heavy;
-      const sk = def.skills[st.cur];
+      const guarding = st.phase === 'guard' && st.guardCfg;
+      if (!guarding && (st.phase !== 'telegraph' || !st.cur)) return;
+      const sk = guarding ? st.guardCfg : def.skills[st.cur];
       if (!sk) return;
       if (!vis(e.pos.x, e.pos.y, left, top, 620)) return;
       const s = worldToScreen(e.pos.x, e.pos.y, sx, sy);
+      if (guarding) {
+        drawGuardFace(s.x, s.y, st.dir || 0, e.r + 24, def.color || RG.PAL.hp, 0.2);
+        drawGuardArrows(s.x, s.y, st.dir || 0, e.r + 40, def.color || RG.PAL.hp, 0.9);
+        drawGuardBadge(s.x, s.y - e.r - 32, def.color || RG.PAL.hp, '盾墙生效：正面减伤 60% · 绕后');
+        return;
+      }
       const t = U.clamp(1 - st.timer / st.total, 0, 1);
       const color = def.color || RG.PAL.hp;
 
@@ -388,7 +448,56 @@ window.RG = window.RG || {};
         ctx.stroke();
         ctx.restore();
       } else if (sk.warn === 'circle') {
-        circleAt(e.pos.x, e.pos.y, sk.radius || 150);
+        const advancingGuard = sk.kind === 'guard' && sk.advanceSpeed;
+        if (advancingGuard) {
+          drawGuardFace(s.x, s.y, st.dir || 0, e.r + 24, color, 0.12 + t * 0.12);
+          drawGuardArrows(s.x, s.y, st.dir || 0, e.r + 40, color, 0.5 + t * 0.4);
+          drawGuardBadge(s.x, s.y - e.r - 32, color, '盾墙预警：横向绕开');
+        } else {
+          circleAt(e.pos.x, e.pos.y, sk.radius || 150);
+        }
+        /* 盾墙推进：同时画出整条压进路线和末端盾击圈，避免终点伤害超出预警 */
+        if (advancingGuard) {
+          const len = sk.advanceSpeed * (sk.dur || 3);
+          const endX = e.pos.x + Math.cos(st.dir) * len;
+          const endY = e.pos.y + Math.sin(st.dir) * len;
+          ctx.save();
+          ctx.translate(s.x, s.y);
+          ctx.rotate(st.dir);
+          ctx.globalAlpha = 0.08 + t * 0.12;
+          ctx.fillStyle = color;
+          ctx.fillRect(-(sk.radius || 160), -(sk.radius || 160), len + (sk.radius || 160) * 2, (sk.radius || 160) * 2);
+          ctx.globalAlpha = 0.45 + t * 0.3;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([8, 7]);
+          ctx.strokeRect(-(sk.radius || 160), -(sk.radius || 160), len + (sk.radius || 160) * 2, (sk.radius || 160) * 2);
+          ctx.restore();
+          circleAt(endX, endY, (sk.bash && sk.bash.radius) || sk.radius || 160);
+        }
+        /* 多段震地在预警阶段画出全部环带，后续每一段都不会无提示生效 */
+        if (sk.pulses && sk.pulses.length > 1) {
+          const c = worldToScreen(e.pos.x, e.pos.y, sx, sy);
+          sk.pulses.forEach(function (pulse, idx) {
+            if (idx === 0 && pulse.kind !== 'ring') return;
+            const outer = pulse.outer || pulse.radius || sk.radius || 150;
+            const inner = pulse.inner || 0;
+            ctx.save();
+            ctx.globalAlpha = 0.08 + t * 0.12;
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.arc(c.x, c.y, outer, 0, Math.PI * 2);
+            if (inner > 0) ctx.arc(c.x, c.y, inner, 0, Math.PI * 2, true);
+            ctx.fill();
+            ctx.globalAlpha = 0.45 + t * 0.35;
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 2;
+            ctx.setLineDash([7, 7]);
+            ctx.beginPath(); ctx.arc(c.x, c.y, outer, 0, Math.PI * 2); ctx.stroke();
+            if (inner > 0) { ctx.beginPath(); ctx.arc(c.x, c.y, inner, 0, Math.PI * 2); ctx.stroke(); }
+            ctx.restore();
+          });
+        }
       } else if (sk.warn === 'targetCircle') {
         const tg = (st.targets && st.targets[0]) || { x: e.pos.x, y: e.pos.y };
         circleAt(tg.x, tg.y, sk.radius || 120);
@@ -661,10 +770,28 @@ window.RG = window.RG || {};
   }
 
   function drawSkillZones(sx, sy, left, top) {
+    const elementZones = game.elementZones || [];
+    for (let i = 0; i < elementZones.length; i++) {
+      const z = elementZones[i];
+      if (z.dead || !vis(z.x, z.y, left, top, z.radius + 8)) continue;
+      const s = worldToScreen(z.x, z.y, sx, sy);
+      const alpha = U.clamp(z.timer / Math.max(0.01, RG.CFG.elements.fire.groundDur), 0.15, 0.55);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = RG.ELEMENTS.fire.color;
+      ctx.beginPath(); ctx.arc(s.x, s.y, z.radius, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = Math.min(0.9, alpha + 0.25);
+      ctx.strokeStyle = RG.ELEMENTS.fire.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(s.x, s.y, z.radius, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    }
     const zones = game.skillZones || [];
     for (let i = 0; i < zones.length; i++) {
       const z = zones[i];
-      if (z.dead || !vis(z.x, z.y, left, top, (z.radius || 80) + 30)) continue;
+      /* 剔除半径要覆盖牵引外环，否则奇点靠近屏幕边缘时牵引场被裁掉 */
+      const visR = Math.max(z.radius || 0, z.pullRadius || 0, 80) + 30;
+      if (z.dead || !vis(z.x, z.y, left, top, visR)) continue;
       const s = worldToScreen(z.x, z.y, sx, sy);
       if (z.kind === 'trap') {
         ctx.strokeStyle = z.arm > 0 ? 'rgba(250,204,21,0.55)' : 'rgba(250,204,21,0.9)';
@@ -683,6 +810,29 @@ window.RG = window.RG || {};
         }
       } else if (z.kind === 'singularity') {
         const grow = Math.min(1, (z.age || 0) / Math.max(0.01, z.pullDur || 1));
+        const pulling = z.pull && (z.age || 0) < (z.pullDur || 1);
+        /* 牵引判定外环：只在实际牵引期间显示，半径 = pullRadius（判定口径），
+           爆炸后消失，避免玩家把爆炸圈误当成牵引范围 */
+        if (pulling && z.pullRadius) {
+          ctx.save();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = 'rgba(168,85,247,' + (0.20 + grow * 0.22) + ')';
+          ctx.setLineDash([7, 6]);
+          ctx.beginPath(); ctx.arc(s.x, s.y, z.pullRadius, 0, Math.PI * 2); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = 'rgba(88,28,135,' + (0.03 + grow * 0.05) + ')';
+          ctx.beginPath(); ctx.arc(s.x, s.y, z.pullRadius, 0, Math.PI * 2); ctx.fill();
+          /* 向心刻度，强调「吸入」方向 */
+          for (let k = 0; k < 4; k++) {
+            const a = (z.age || 0) * 1.6 + k * Math.PI / 2;
+            ctx.beginPath();
+            ctx.moveTo(s.x + Math.cos(a) * (z.pullRadius - 14), s.y + Math.sin(a) * (z.pullRadius - 14));
+            ctx.lineTo(s.x + Math.cos(a) * z.pullRadius, s.y + Math.sin(a) * z.pullRadius);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+        /* 中心奇点：收缩到爆炸半径，爆炸后保留该圈 */
         ctx.fillStyle = 'rgba(88,28,135,' + (0.10 + grow * 0.18) + ')';
         ctx.beginPath(); ctx.arc(s.x, s.y, z.radius * (0.35 + grow * 0.65), 0, Math.PI * 2); ctx.fill();
         ctx.strokeStyle = RG.PAL.epic;

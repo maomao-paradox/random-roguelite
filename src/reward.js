@@ -23,8 +23,8 @@ RG.reward = (function () {
     return RG.CURSES.filter(function (c) { return !c.bossOnly && !isBanned('curse', c); });
   }
 
-  /* 传说藏品获取门槛：高档藏品可以要求波次与来源，默认不出现在普通池。
-     source 目前有 boss / crate / event / routeElite / caravan / special。 */
+  /* 藏品获取门槛：高档藏品可以要求波次与来源，默认不出现在普通池。
+     source 包括 boss / crate / event / routeElite / caravan / caravan_battle / special。 */
   function gateAllows(item, opt) {
     if (!item) return true;
     const wave = typeof opt.wave === 'number' ? opt.wave : 0;
@@ -68,13 +68,9 @@ RG.reward = (function () {
     if (typeof opt.wave !== 'number') {
       opt.wave = (RG.sim && RG.sim.game && RG.sim.game.wave) || 0;
     }
-    const hasFusedFate = p.collectibles && p.collectibles.some(function (c) {
-      return c.id === 'fate_reversal';
-    });
+    if (p && p.flags && p.flags.collectibleCap > 0) return [];
     return RG.COLLECTIBLES.filter(function (c) {
       if (c.fusedOnly || owned.indexOf(c.id) >= 0 || isBanned('collectible', c) || !gateAllows(c, opt)) return false;
-      /* 已合成命运翻转后，不再重复发放两件已经消耗掉的材料。 */
-      if (hasFusedFate && (c.id === 'fate_rebirth' || c.id === 'broken_watch')) return false;
       return true;
     });
   }
@@ -223,7 +219,7 @@ RG.reward = (function () {
         lines.push({ text: T('额外成长：') + ctx.growth, positive: true, sign: false });
       }
     } else if (kind === 'curse') {
-      /* 命运翻转 / 无咒面纱的卡面显示结算后的真实效果。
+      /* 超越生死 / 无咒面纱的卡面显示结算后的真实效果。
          v50 起诅咒只保留负面，旧数据里的 pos 不再展示。 */
       const blessed = !!(ctx && ctx.player && ctx.player.flags && ctx.player.flags.curseBless);
       const veiled = !!(ctx && ctx.player && ctx.player.flags && ctx.player.flags.curseVeil);
@@ -232,8 +228,8 @@ RG.reward = (function () {
       if (changed) {
         curseSwapLines(item, { blessed: blessed, veil: veiled }).forEach(function (l) { lines.push(l); });
         if (!lines.length) lines.push({ text: T('负面效果已全部无视'), positive: true, sign: false });
-        meta = (blessed && veiled) ? T('诅咒 · 命运翻转 + 无咒面纱：负面已无视')
-          : (veiled ? T('诅咒 · 无咒面纱：已无视负面') : T('诅咒 · 命运翻转：负面翻转为收益'));
+        meta = (blessed && veiled) ? T('诅咒 · 超越生死 + 无咒面纱：负面已无视')
+          : (veiled ? T('诅咒 · 无咒面纱：已无视负面') : T('诅咒 · 超越生死：负面翻转为收益'));
       } else {
         Object.keys(eff).forEach(function (k) {
           lines.push(RG.describeEffect(k, eff[k]));
@@ -275,16 +271,16 @@ RG.reward = (function () {
       meta = T('属性强化') + ' · ' + RG.RARITY[item.rarity].label +
         (t.source === 'passive' ? ' · ' + T('单体被动') : ' · ' + T('单体技能'));
     } else {
-      const activeFate = !!(ctx && ctx.player && ctx.player.flags && ctx.player.flags.curseBless);
+      const activeCurseBless = !!(ctx && ctx.player && ctx.player.flags && ctx.player.flags.curseBless);
       const shownEffects = (kind === 'collectible' && RG.player.effectiveCollectibleEffects)
-        ? RG.player.effectiveCollectibleEffects(item, activeFate) : item.effects;
+        ? RG.player.effectiveCollectibleEffects(item, activeCurseBless) : item.effects;
       Object.keys(shownEffects).forEach(function (k) {
         const d = RG.describeEffect(k, shownEffects[k]);
         lines.push(d);
       });
       if (kind === 'collectible') {
-        /* 纯故事藏品 / 未共鸣的隐藏藏品：只展示故事，不暴露实际效果。 */
-        if (item.storyOnly || (item.hidden && !activeFate)) {
+        /* 纯故事藏品 / 未激活的隐藏藏品：只展示故事，不暴露实际效果。 */
+        if (item.storyOnly || (item.hidden && !activeCurseBless)) {
           lines.push({ text: item.desc, positive: false, sign: false, tone: 'muted' });
         }
         /* 附带诅咒：卡面直接显示获得后会实际生效的诅咒效果。 */
@@ -319,8 +315,7 @@ RG.reward = (function () {
       }
       meta = kind === 'collectible'
         ? (item.storyOnly ? (T('故事藏品') + ' · ' + RG.RARITY[item.rarity].label)
-          : (item.hidden ? (T('收藏品') + ' · ' + RG.RARITY[item.rarity].label +
-              (activeFate ? ' · ' + T('命运合契') : ''))
+          : (item.hidden ? (T('收藏品') + ' · ' + RG.RARITY[item.rarity].label)
             : (T('收藏品') + ' · ' + RG.RARITY[item.rarity].label)))
         : (T('属性强化') + ' · ' + RG.RARITY[item.rarity].label);
     }
@@ -341,7 +336,7 @@ RG.reward = (function () {
     };
   }
 
-  /* 结算后的真实诅咒效果；无 opts 时按命运翻转已共鸣处理，供纯展示调用 */
+  /* 结算后的真实诅咒效果；无 opts 时按诅咒已翻转处理，供纯展示调用 */
   function curseSwapLines(item, opts) {
     if (!item || !item.effects || !RG.player.effectiveCurseEffects ||
         !RG.player.curseSwapEnabled || !RG.player.curseSwapEnabled(item)) return [];
@@ -559,11 +554,13 @@ RG.reward = (function () {
     return picks;
   }
   /* 强制给一份随机藏品：事件、精英狩猎等「只掉藏品」的场景共用。
-     藏品池已集满时返回 null，不再用诅咒顶替。 */
-  function grantCollectible(game, source) {
+     藏品池已集满时返回 null，不再用诅咒顶替。
+     opt.excludeCursed=true 时排除自带 grantCurse 的藏品，用于「纯正面收益」事件。 */
+  function grantCollectible(game, source, opt) {
     const p = game.player;
     if (!p) return null;
-    const stock = collectibleStock(p, { wave: game.wave, source: source });
+    let stock = collectibleStock(p, { wave: game.wave, source: source });
+    if (opt && opt.excludeCursed) stock = stock.filter(function (it) { return !it.grantCurse; });
     if (!stock.length) return null;
     const item = pickCollectible(stock);
     const card = cardFrom('collectible', item, { player: p });
@@ -584,18 +581,30 @@ RG.reward = (function () {
   }
   /* 强制给一份随机藏品 / 诅咒：补给箱与 Boss 战利品共用。
      藏品只从未拥有的池里取；藏品池集满后只能出诅咒。
-     opt.kind='collectible' 时只出藏品，池空则返回 null。 */
+     opt.kind='collectible' 时只出藏品；fallbackCurse=true 可在池空时改给诅咒。
+     minRarity 可限制藏品最低稀有度。 */
   function grantSpecial(game, opt) {
     opt = opt || {};
     const p = game.player;
     if (!p) return null;
     const forceCollectible = opt.kind === 'collectible';
     const drop = opt.drop || C.bossDrop || C.crate.drop;
-    const stock = collectibleStock(p, { wave: game.wave, source: opt.source || 'special' });
-    if (forceCollectible && !stock.length) return null;
+    const minRarity = opt.minRarity ? RG.RARITY[opt.minRarity] : null;
+    if (opt.minRarity && !minRarity) throw new Error('未知的最低藏品稀有度：' + opt.minRarity);
+    let stock = collectibleStock(p, { wave: game.wave, source: opt.source || 'special' });
+    if (minRarity) {
+      stock = stock.filter(function (item) {
+        const rarity = RG.RARITY[item.rarity];
+        return rarity && rarity.rank >= minRarity.rank;
+      });
+    }
+    const fallbackCurse = forceCollectible && !!opt.fallbackCurse;
+    if (forceCollectible && !stock.length && !fallbackCurse) return null;
     const total = (drop.collectible || 0) + (drop.curse || 0);
     const curseChance = total > 0 ? (drop.curse || 0) / total : 1;
-    const isCurse = !forceCollectible && (!stock.length || U.chance(curseChance));
+    const isCurse = forceCollectible
+      ? fallbackCurse && !stock.length
+      : !stock.length || U.chance(curseChance);
     if (isCurse && !curseStock().length) return null;
     const item = isCurse ? U.pick(curseStock()) : pickCollectible(stock);
     if (!item) return null;
@@ -606,22 +615,18 @@ RG.reward = (function () {
       curseStacks: p.curseStacks, source: opt.source || 'special'
     };
   }
-  /* 崭新命运 + 破碎的怀表 → 命运翻转；两件材料都被消耗。 */
-  function fuseFate(p) {
+  /* 三件无名遗物合成「超越生死」，并清空其他藏品。 */
+  function fuseNamelessRegalia(p) {
     if (!p || !p.collectibles) return null;
-    const hasRebirth = p.collectibles.some(function (c) { return c.id === 'fate_rebirth'; });
-    const hasWatch = p.collectibles.some(function (c) { return c.id === 'broken_watch'; });
-    if (!hasRebirth || !hasWatch) return null;
-    const final = RG.COLLECTIBLES.filter(function (c) { return c.id === 'fate_reversal'; })[0];
-    if (!final) return null;
-    const kept = p.collectibles.filter(function (c) {
-      return c.id !== 'fate_rebirth' && c.id !== 'broken_watch';
+    const pieces = ['nameless_crown', 'nameless_scepter', 'nameless_ring'];
+    const complete = pieces.every(function (id) {
+      return p.collectibles.some(function (c) { return c.id === id; });
     });
+    if (!complete) return null;
+    const final = RG.COLLECTIBLES.filter(function (c) { return c.id === 'beyond_life_death'; })[0];
+    if (!final) throw new Error('无名遗物合成缺少「超越生死」配置');
     p.collectibles.length = 0;
-    kept.forEach(function (c) { p.collectibles.push(c); });
-    if (!p.collectibles.some(function (c) { return c.id === 'fate_reversal'; })) {
-      p.collectibles.push(final);
-    }
+    p.collectibles.push(final);
     const fresh = RG.Save && RG.Save.unlockItem ? RG.Save.unlockItem('collectible', final.id) : false;
     if (fresh && RG.ui && RG.ui.toast) RG.ui.toast('图鉴解锁：' + final.name);
     return final;
@@ -708,44 +713,39 @@ RG.reward = (function () {
     }
 
     if (card.kind === 'collectible') {
+      if (p.flags && p.flags.collectibleCap > 0 && card.item.id !== 'beyond_life_death') {
+        RG.ui.toast('超越生死：只能持有这件藏品');
+        return { ok: false, kind: 'collectible', capped: true };
+      }
       if (isBanned('collectible', card.item)) return { ok: false, kind: 'collectible', banned: true };
       const fresh = RG.Save && RG.Save.unlockItem ? RG.Save.unlockItem('collectible', card.item.id) : false;
       if (fresh && RG.ui && RG.ui.toast) RG.ui.toast('图鉴解锁：' + card.item.name);
       const clearAll = !!(card.item.effects && card.item.effects.clearCollectibles);
-      const hadWatch = p.collectibles.some(function (c) { return c.id === 'broken_watch'; });
       let cleared = 0;
       let clearedCurses = 0;
       if (clearAll) {
-        /* 清场时保留已合成的命运翻转；若正在拿崭新命运，也保留破碎的怀表作为合成材料。 */
-        const keepIds = card.item.id === 'fate_rebirth' ? ['fate_reversal'] : [];
-        if (card.item.id === 'fate_rebirth' && hadWatch) keepIds.push('broken_watch');
-        const kept = p.collectibles.filter(function (c) { return keepIds.indexOf(c.id) >= 0; });
-        cleared = p.collectibles.length - kept.length;
-        /* 被保留下来作为合成材料的怀表最终也会被消耗，计入清空数量。 */
-        if (card.item.id === 'fate_rebirth' && hadWatch) cleared += 1;
+        cleared = p.collectibles.length;
         clearedCurses = p.curses.length;
         p.collectibles.length = 0;
-        kept.forEach(function (c) { p.collectibles.push(c); });
         p.curses.length = 0;
         p.curseStacks = 0;
         game.pendingCorrupt = false;
       }
+      if (card.item.id === 'beyond_life_death') {
+        cleared = p.collectibles.length;
+        p.collectibles.length = 0;
+      }
+      const priorCollectibles = p.collectibles.length;
       p.collectibles.push(card.item);
 
-      /* 两种顺序都合成：先怀表后崭新命运、或先崭新命运后怀表。 */
-      let fused = null;
-      if (card.item.id === 'fate_rebirth' && hadWatch) {
-        fused = fuseFate(p);
-      } else if (card.item.id === 'broken_watch' &&
-                 p.collectibles.some(function (c) { return c.id === 'fate_rebirth'; })) {
-        fused = fuseFate(p);
-      }
+      const fused = card.item.id === 'beyond_life_death' ? card.item : fuseNamelessRegalia(p);
+      if (fused && card.item.id !== 'beyond_life_death') cleared = priorCollectibles;
 
       const bound = card.item.grantCurse
         ? RG.CURSES.filter(function (c) { return c.id === card.item.grantCurse; })[0] : null;
       if (fused) {
         RG.player.recalc(p);
-        RG.ui.toast('命运合契：崭新命运 + 破碎的怀表 → 命运翻转');
+        RG.ui.toast('三件无名遗物合一：超越生死');
         RG.fx.curseFlash();
       } else if (bound) {
         const gain = RG.player.gainCurse(p, bound);
@@ -758,8 +758,7 @@ RG.reward = (function () {
       }
       if (clearAll) {
         p.stats.hp = p.stats.maxHp;
-        const keptText = p.collectibles.some(function (c) { return c.id === 'fate_reversal'; }) ? ' · 保留命运翻转' : '';
-        RG.ui.toast('崭新命运：清空 ' + cleared + ' 件藏品 · ' + clearedCurses + ' 层诅咒' + keptText + ' · 生命回满');
+        RG.ui.toast('崭新命运：清空 ' + cleared + ' 件藏品 · ' + clearedCurses + ' 层诅咒 · 生命回满');
         RG.fx.curseFlash();
       }
       p.lockedCard = null;

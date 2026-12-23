@@ -111,7 +111,17 @@ RG.enemy = (function () {
     opts = opts || {};
     const def = RG.ENEMIES[type];
     const bossDef = opts.boss ? (RG.BOSSES[type] || RG.BOSSES.heavy) : null;
-    const guardDef = opts.guard ? (RG.CARAVAN_GUARDS[type] || null) : null;
+    let guardDef = opts.guard ? (RG.CARAVAN_GUARDS[type] || null) : null;
+    if (guardDef && opts.guardVariant && RG.CARAVAN_GUARD_VARIANTS && RG.CARAVAN_GUARD_VARIANTS[opts.guardVariant]) {
+      const variant = RG.CARAVAN_GUARD_VARIANTS[opts.guardVariant];
+      guardDef = Object.assign({}, guardDef, variant);
+      const selected = {};
+      (variant.skillIds || guardDef.skillIds || []).forEach(function (id) {
+        const sk = (variant.skills && variant.skills[id]) || (RG.CARAVAN_GUARDS[type].skills || {})[id];
+        if (sk) selected[id] = sk;
+      });
+      guardDef.skills = selected;
+    }
     const hpMul = Math.pow(C.enemyHpGrowth, wave - 1);
     const atkMul = Math.pow(C.enemyAtkGrowth, wave - 1);
     const lateWave = Math.max(0, wave - C.enemyLateFromWave);
@@ -177,9 +187,10 @@ RG.enemy = (function () {
       burnTimer: 0, burnDps: 0, burnTick: 0, shockTimer: 0, shockAmt: 0,
       phase: Math.random() * Math.PI * 2, spawnT: 0.35,
       elite: opts.elite || (guardDef ? 'caravan' : null), boss: !!opts.boss, corrupt: !!opts.corrupt,
-      routeElite: !!opts.routeElite, guard: !!guardDef,
+      routeElite: !!opts.routeElite, huntBoss: !!opts.huntBoss, guard: !!guardDef,
       dead: false, hitTimer: 0, markTimer: 0, markAmt: 0,
       bossDef: skillDef, bossTitle: bossDef ? bossDef.title : '',
+      guardAnchor: null, formationSide: opts.formationSide || 0,
       atkBase: atk, speedBase: speed, hasteTimer: 0, hasteMult: 1,
       linkBossId: null, armorLayers: 0, armorTimer: 0, armorPlateHp: 0,
       raiseBuffTimer: 0, phantom: !!opts.phantom, cloneOf: opts.cloneOf || null,
@@ -248,7 +259,10 @@ RG.enemy = (function () {
       for (let i = 0; i < bossCount; i++) {
         queue.push({
           delay: (normalCount + eliteCount + 1.5 + i * 1.5) * C.spawnInterval,
-          spec: { type: bossTypes[i] || U.pick(RG.BOSS_ORDER), boss: true, statMult: statMult }
+          spec: {
+            type: bossTypes[i] || U.pick(RG.BOSS_ORDER),
+            boss: true, huntBoss: true, statMult: statMult
+          }
         });
       }
       game.routeElite = false;
@@ -407,6 +421,15 @@ RG.enemy = (function () {
       }
     }
 
+    /* 商队术士法阵联动：重装存活时获得少量减伤，重装倒下后立即失效 */
+    if (e.guard && e.bossDef && e.bossDef.formationLink && game.enemies) {
+      const link = e.bossDef.formationLink;
+      const protectedBy = game.enemies.some(function (m) {
+        return !m.dead && m.guard && m.type === link.sourceType;
+      });
+      if (protectedBy) dmg = Math.max(1, Math.round(dmg * (1 - (link.damageReduction || 0))));
+    }
+
     /* 盾兵链接：只要还有活着的盾兵，Boss 本体减伤 */
     if (st && defOf(e).summon && defOf(e).summon.link && game.enemies) {
       let living = 0;
@@ -436,12 +459,12 @@ RG.enemy = (function () {
     e.flash = 0.06;
     e.hitTimer = 0.1;
     if (!opts.silent) {
-      RG.fx.text(e.pos.x + U.randFloat(-6, 6), e.pos.y - e.r - 6,
-        String(Math.round(dmg)), opts.crit ? RG.PAL.gold : (opts.color || RG.PAL.text),
+      RG.fx.text(e.pos.x + U.randFloat(-6, 6), e.pos.y - e.r - (opts.bonusHit ? 24 : 6),
+        String(Math.round(dmg)), opts.color || RG.PAL.text,
         opts.crit ? 24 : 18, opts.crit);
-      RG.audio.play(opts.crit ? 'crit' : 'hit');
+      if (!opts.bonusHit) RG.audio.play(opts.crit ? 'crit' : 'hit');
     }
-    if (opts.crit) RG.fx.shakeHit(3);
+    if (opts.crit && !opts.bonusHit) RG.fx.shakeHit(3);
     /* 顿帧；持续中毒伤害不打断节奏 */
     if (!opts.fromReflect && !opts.fromPoison && !opts.fromBurn) game.hitstop = C.hitStop;
 
@@ -449,7 +472,7 @@ RG.enemy = (function () {
     if (e.hp <= 0) {
       die(e, game);
     } else if (applied > 0 && !opts.silent && opts.element && opts.attacker && opts.attacker === game.player) {
-      applyElementStatus(e, opts.element, opts.skillPower || 1, game);
+      applyElementStatus(e, opts.element, opts.statusPower || opts.skillPower || 1, game);
     }
     return applied;
   }
@@ -528,14 +551,25 @@ RG.enemy = (function () {
 
     /* Boss：额外一次三选一 + 强制掉落一份随机藏品 / 诅咒 */
     if (e.boss) {
+      if (!game.firstBossDefeated) {
+        game.firstBossDefeated = true;
+        game.affinityEventPending = true;
+        game.pendingPandoras = (game.pendingPandoras || 0) + 1;
+        game.pendingPassivePandoras = (game.pendingPassivePandoras || 0) + 1;
+      }
       game.pendingPicks += 1;
       RG.ui.toast('Boss 击破：额外一次三选一');
       RG.fx.ring(e.pos.x, e.pos.y, 90, RG.PAL.legend);
 
-      const loot = RG.reward.grantSpecial(game, { drop: C.bossDrop, source: 'boss' });
+      const loot = e.huntBoss
+        ? RG.reward.grantSpecial(game, {
+          kind: 'collectible', fallbackCurse: true, minRarity: 'epic', source: 'boss'
+        })
+        : RG.reward.grantSpecial(game, { drop: C.bossDrop, source: 'boss' });
       if (loot) {
         const tag = loot.isCurse ? '诅咒' : '藏品';
-        RG.ui.toast('Boss 战利品：' + tag + '「' + loot.item.name + '」');
+        RG.ui.toast((e.huntBoss ? '精英狩猎 Boss 战利品：' : 'Boss 战利品：') +
+          tag + '「' + loot.item.name + '」');
         RG.fx.text(e.pos.x, e.pos.y - e.r - 40, tag + '：' + loot.item.name,
           loot.isCurse ? RG.PAL.neg : RG.PAL.gold, 15, true);
         if (game.timeline) {
@@ -787,6 +821,44 @@ RG.enemy = (function () {
     return e.bossDef || RG.BOSSES.heavy;
   }
 
+  function nearestGuardHeavy(e, game) {
+    if (!game || !game.enemies) return null;
+    let best = null, bestD = Infinity;
+    for (let i = 0; i < game.enemies.length; i++) {
+      const m = game.enemies[i];
+      if (m.dead || !m.guard || m.type !== 'heavy') continue;
+      const d = U.dist(e.pos.x, e.pos.y, m.pos.x, m.pos.y);
+      if (d < bestD) { best = m; bestD = d; }
+    }
+    return best;
+  }
+
+  function guardFormationPos(e, game, p) {
+    const heavy = nearestGuardHeavy(e, game);
+    const cfg = e.bossDef && e.bossDef.formation;
+    if (!heavy || !cfg) return null;
+    const away = U.norm(heavy.pos.x - p.pos.x, heavy.pos.y - p.pos.y);
+    const side = e.formationSide || 1;
+    return {
+      x: heavy.pos.x + away.x * (cfg.radius || 150) - away.y * (cfg.side || 70) * side,
+      y: heavy.pos.y + away.y * (cfg.radius || 150) + away.x * (cfg.side || 70) * side
+    };
+  }
+
+  function retreatTarget(e, game, p, sk) {
+    const away = U.norm(e.pos.x - p.pos.x, e.pos.y - p.pos.y);
+    let target = { x: e.pos.x + away.x * (sk.distance || 220), y: e.pos.y + away.y * (sk.distance || 220) };
+    if (sk.preferAlly) {
+      const heavy = nearestGuardHeavy(e, game);
+      if (heavy) {
+        const ha = U.norm(heavy.pos.x - p.pos.x, heavy.pos.y - p.pos.y);
+        const allyPos = { x: heavy.pos.x + ha.x * 105, y: heavy.pos.y + ha.y * 105 };
+        if (U.dist(e.pos.x, e.pos.y, allyPos.x, allyPos.y) <= (sk.distance || 220) * 1.35) target = allyPos;
+      }
+    }
+    return target;
+  }
+
   /* 远距 / 中距 / 近身三档：近 ≤230，中 230–430，远 >430；每第 3 次固定放机制技 */
   function pickBossSkill(e, def, d) {
     const st = e.bossState;
@@ -814,7 +886,8 @@ RG.enemy = (function () {
     return id;
   }
 
-  function makeBossTargets(e, p, sk) {
+  function makeBossTargets(e, game, p, sk) {
+    if (sk.kind === 'retreat') return [retreatTarget(e, game, p, sk)];
     if (sk.warn === 'multi' || sk.kind === 'rain' || sk.kind === 'acid') {
       const n = sk.circles || 3;
       const out = [];
@@ -842,6 +915,26 @@ RG.enemy = (function () {
     if (st.staggerTimer > 0) {
       st.staggerTimer -= dt;
       e.attackTimer = Math.max(e.attackTimer, 0.1);
+      st.followupTimer = 0;
+      return;
+    }
+
+    /* 重力锁链命中后的追冲锋：短暂停顿后沿锁定方向再次压迫 */
+    if (st.followupTimer > 0) {
+      st.followupTimer -= dt;
+      if (st.followupTimer <= 0) {
+        const follow = st.followupCfg || {};
+        st.cur = 'charge';
+        st.phase = 'telegraph';
+        st.total = follow.telegraph || 0.28;
+        st.timer = st.total;
+        st.origin.x = e.pos.x; st.origin.y = e.pos.y;
+        st.hitDone = false;
+        st.isFollowup = true;
+        st.castCount++;
+        RG.fx.text(e.pos.x, e.pos.y - e.r - 26, '锁链追冲', def.color, 15, true);
+        RG.audio.play('cry');
+      }
       return;
     }
 
@@ -933,12 +1026,27 @@ RG.enemy = (function () {
       return;
     }
 
-    /* 架盾：持续时间内保持面向，结束回冷却 */
+    /* 盾墙推进：方向锁定，持续向玩家所在侧压进；结束后盾击收尾 */
     if (st.phase === 'guard') {
+      const g = st.guardCfg || {};
       st.guardTimer -= dt;
-      /* 架盾方向在起手时锁定：玩家可以绕后，不跟着玩家转 */
+      if (g.advanceSpeed) {
+        const ox = e.pos.x, oy = e.pos.y;
+        const step = g.advanceSpeed * dt;
+        const dx = Math.cos(st.dir) * step, dy = Math.sin(st.dir) * step;
+        if (RG.wall) RG.wall.moveCircle(e, dx, dy, e.r, game);
+        else { e.pos.x += dx; e.pos.y += dy; }
+        st.guardMoved = (st.guardMoved || 0) + U.dist(ox, oy, e.pos.x, e.pos.y);
+        if (st.guardMoved >= (g.advanceDistance || 99999)) st.guardTimer = Math.min(st.guardTimer, 0.05);
+      }
       if (st.guardTimer <= 0) {
-        endBossSkill(e, (st.guardCfg && st.guardCfg.cd) || 10, 0.5);
+        if (g.bash && !e.dead) {
+          bossAreaHit(e, game, p, e.pos.x, e.pos.y, g.bash.radius || g.radius || 160,
+            Object.assign({}, g, g.bash), { color: def.color });
+          RG.audio.play('hit');
+          game.shake = Math.max(game.shake, 6);
+        }
+        endBossSkill(e, g.cd || 10, 0.6);
       }
       return;
     }
@@ -994,7 +1102,8 @@ RG.enemy = (function () {
     }
 
     if (st.phase === 'charge') {
-      const sk = def.skills[st.cur] || RG.CFG.bossSkills.charge;
+      const baseSk = def.skills[st.cur] || RG.CFG.bossSkills.charge;
+      const sk = st.isFollowup ? Object.assign({}, baseSk, st.followupCfg || {}) : baseSk;
       /* 升空阶段：蝙蝠 Boss 停在原地，近战无法命中，远程仍可打 */
       if (st.airTimer > 0) {
         st.airTimer -= dt;
@@ -1013,7 +1122,8 @@ RG.enemy = (function () {
           e.pos.x = end.x; e.pos.y = end.y;
           e.airborne = false;
           RG.fx.text(e.pos.x, e.pos.y - e.r - 16, '撞墙', RG.PAL.gold, 14, true);
-          endBossSkill(e, (sk.cd || 7) * 1.15, 0.9);
+          endBossSkill(e, (sk.cd || 7) * 1.15, sk.whiffRecover || 0.9);
+          st.isFollowup = false;
           return;
         }
       }
@@ -1043,7 +1153,9 @@ RG.enemy = (function () {
       }
       if (st.travelled >= (sk.dash || 420)) {
         e.airborne = false;
-        endBossSkill(e, sk.cd || 7, 0.55);
+        endBossSkill(e, sk.cd || 7, st.hitDone ? (sk.hitRecover || 0.55) : (sk.whiffRecover || 0.9));
+        st.isFollowup = false;
+        st.followupTimer = 0;
       }
       return;
     }
@@ -1070,8 +1182,32 @@ RG.enemy = (function () {
     const mdx = mx - e.pos.x, mdy = my - e.pos.y;
     const md = Math.hypot(mdx, mdy) || 1;
     const mnx = mdx / md, mny = mdy / md;
-    if (e.guard && e.ai === 'kite') {
-      /* 商队弓手 / 法师保持射程，不贴脸；被墙隔开时先绕墙 */
+    if (e.guard && e.type === 'heavy' && e.guardAnchor) {
+      /* 商队重装守营地：玩家过远时回位，不追出整个战场 */
+      const anchor = e.guardAnchor;
+      const leash = (e.bossDef && e.bossDef.guardAnchor && e.bossDef.guardAnchor.leash) || 300;
+      const anchorD = U.dist(e.pos.x, e.pos.y, anchor.x, anchor.y);
+      if (d > leash || anchorD > leash * 0.85) {
+        const ax = anchor.x - e.pos.x, ay = anchor.y - e.pos.y;
+        const ad = Math.hypot(ax, ay) || 1;
+        e.pos.x += ax / ad * speed * dt;
+        e.pos.y += ay / ad * speed * dt;
+      } else {
+        e.pos.x += mnx * speed * 0.72 * dt;
+        e.pos.y += mny * speed * 0.72 * dt;
+      }
+    } else if (e.guard && e.bossDef && e.bossDef.formation && nearestGuardHeavy(e, game)) {
+      /* 弓手 / 术士沿重装背侧重新选位，重装倒下后恢复普通风筝 */
+      const fp = guardFormationPos(e, game, p);
+      const fdx = fp.x - e.pos.x, fdy = fp.y - e.pos.y;
+      const fd = Math.hypot(fdx, fdy) || 1;
+      if (fd > 24) {
+        const fs = Math.min(speed, fd * 2.2);
+        e.pos.x += fdx / fd * fs * dt;
+        e.pos.y += fdy / fd * fs * dt;
+      }
+    } else if (e.guard && e.ai === 'kite') {
+      /* 重装已倒：远程守卫保持射程，不贴脸 */
       if (navWp) {
         e.pos.x += mnx * speed * dt;
         e.pos.y += mny * speed * dt;
@@ -1111,10 +1247,13 @@ RG.enemy = (function () {
     st.dir = U.angleTo(e.pos.x, e.pos.y, p.pos.x, p.pos.y);
     st.origin.x = e.pos.x;
     st.origin.y = e.pos.y;
-    st.targets = makeBossTargets(e, p, sk);
+    st.targets = makeBossTargets(e, game, p, sk);
     st.hits = 0;
     st.interruptDamage = 0;
     st.cancelSkill = false;
+    st.isFollowup = false;
+    st.followupCfg = null;
+    st.followupTimer = 0;
     st.castCount++;
     st.lastSkill = id;
 
@@ -1208,6 +1347,7 @@ RG.enemy = (function () {
     const color = def.color;
 
     if (sk.kind === 'charge') {
+      const chargeSk = st.isFollowup ? Object.assign({}, sk, st.followupCfg || {}) : sk;
       st.phase = 'charge';
       st.travelled = 0;
       st.hitDone = false;
@@ -1273,7 +1413,13 @@ RG.enemy = (function () {
       }
       RG.audio.play(hit ? 'hit' : 'cry');
       game.shake = Math.max(game.shake, hit ? 8 : 4);
-      endBossSkill(e, sk.cd || 9, 0.7);
+      if (hit && sk.followup) {
+        st.followupCfg = sk.followup;
+        st.followupTimer = sk.followup.delay || 0.42;
+        endBossSkill(e, sk.cd || 7.5, 0.18);
+      } else {
+        endBossSkill(e, sk.cd || 7.5, 0.6);
+      }
       return;
     }
 
@@ -1301,6 +1447,7 @@ RG.enemy = (function () {
       st.guardCfg = sk;
       st.guardTimer = sk.dur || 3;
       st.guardDamage = 0;
+      st.guardMoved = 0;
       st.dir = U.angleTo(e.pos.x, e.pos.y, p.pos.x, p.pos.y);
       RG.fx.ring(e.pos.x, e.pos.y, sk.radius || 160, color);
       RG.ui.toast(e.name + ' 架起铁壁：绕后或打破正面');
@@ -1326,9 +1473,21 @@ RG.enemy = (function () {
     if (sk.kind === 'markburst') {
       spawnMark(e, game, p, sk, color);
       RG.audio.play('cry');
-      RG.fx.text(p.pos.x, p.pos.y - 30, '音爆标记', RG.PAL.hp, 14, true);
+      RG.fx.text(p.pos.x, p.pos.y - 30, sk.markLabel || '音爆标记', RG.PAL.hp, 14, true);
       game.shake = Math.max(game.shake, 4);
       endBossSkill(e, sk.cd || 7, 0.55);
+      return;
+    }
+
+    if (sk.kind === 'retreat') {
+      const t = (st.targets && st.targets[0]) || retreatTarget(e, game, p, sk);
+      const ox = e.pos.x, oy = e.pos.y;
+      if (RG.wall && game.walls) RG.wall.moveCircle(e, t.x - ox, t.y - oy, e.r, game);
+      else { e.pos.x = t.x; e.pos.y = t.y; }
+      RG.fx.burst(ox, oy, color, 8, e.r);
+      RG.fx.burst(e.pos.x, e.pos.y, color, 8, e.r);
+      RG.audio.play('dash');
+      endBossSkill(e, sk.cd || 6, 0.45);
       return;
     }
 
@@ -1677,14 +1836,18 @@ RG.enemy = (function () {
     });
   }
 
-  /* 音爆标记：在玩家脚下留一个可被打碎的节点，延迟后爆炸 */
+  /* 落点印记：默认可被打碎（蝙蝠音爆标记）；breakable:false 的印记必定引爆。
+   * 同时存一份施法者攻击力快照，让已放出的印记在施法者阵亡后仍能结算。 */
   function spawnMark(owner, game, p, sk, color) {
-    const nodeHp = sk.nodeHp || Math.round(owner.maxHp * (sk.nodeHpPct || 0.05));
+    const breakable = sk.breakable !== false;
+    const nodeHp = breakable ? (sk.nodeHp || Math.round(owner.maxHp * (sk.nodeHpPct || 0.05))) : 0;
     addHazard(game, {
       kind: 'mark', owner: owner, x: p.pos.x, y: p.pos.y, radius: sk.radius || 110,
-      delay: sk.markDelay || 1.4, mult: sk.mult || 1.4, nodeHp: nodeHp,
+      delay: sk.markDelay || 1.4, mult: sk.mult || 1.4,
+      nodeHp: nodeHp, breakable: breakable, atk: owner.atk,
+      slow: sk.slow || 0, slowDur: sk.slowDur || 1.5,
       life: (sk.markDelay || 1.4) + 0.1, color: color || defOf(owner).color,
-      label: sk.label || '音爆标记'
+      label: sk.markLabel || sk.label || '音爆标记'
     });
   }
 
@@ -1929,9 +2092,13 @@ RG.enemy = (function () {
       if (h.kind === 'mark') {
         h.delay -= dt;
         if (h.delay <= 0) {
-          if (h.nodeHp > 0) {
-            bossHazardHit(h, game, p, h.mult, {});
+          /* 可打碎节点被击破则取消；不可打碎的落点印记必定引爆 */
+          if (h.breakable === false || h.nodeHp > 0) {
             RG.fx.ring(h.x, h.y, h.radius, RG.PAL.hp);
+            /* 只结算预警圈内的玩家：跑出圈就该躲掉，不能全屏命中 */
+            if (p && !p.dead && U.dist(h.x, h.y, p.pos.x, p.pos.y) <= h.radius + RG.CFG.playerRadius) {
+              bossHazardHit(h, game, p, h.mult, { slow: h.slow, slowDur: h.slowDur });
+            }
           }
           h.dead = true;
         }
@@ -1982,8 +2149,11 @@ RG.enemy = (function () {
   function bossHazardHit(h, game, p, mult, opts) {
     opts = opts || {};
     const owner = h.owner;
-    if (!owner || owner.dead) return 0;
-    const dmg = RG.player.takeDamage(p, owner.atk * (mult || 1), game, owner);
+    if (!owner) return 0;
+    /* 落点印记带 atk 快照：施法者先死也不取消已放出的爆炸；其它 hazard 保持原行为 */
+    if (owner.dead && h.atk == null) return 0;
+    const atk = h.atk != null ? h.atk : owner.atk;
+    const dmg = RG.player.takeDamage(p, atk * (mult || 1), game, owner);
     if (dmg > 0) {
       if (opts.knock) {
         const n = U.norm(p.pos.x - h.x, p.pos.y - h.y);
@@ -2012,7 +2182,8 @@ RG.enemy = (function () {
           RG.ui.toast('白骨牢笼已破：一根骨头被打碎');
           RG.fx.burst(h.x, h.y, h.color, 10, h.radius);
         }
-      } else if (h.kind === 'mark' && h.nodeHp > 0 && U.dist(h.x, h.y, p.pos.x, p.pos.y) <= 120) {
+      } else if (h.kind === 'mark' && h.breakable !== false && h.nodeHp > 0 &&
+                 U.dist(h.x, h.y, p.pos.x, p.pos.y) <= 120) {
         h.nodeHp -= Math.max(1, dmg || 1);
         if (h.nodeHp <= 0) {
           h.dead = true;

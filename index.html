@@ -84,8 +84,13 @@
           <span class="difficulty-label">难度</span>
           <div id="difficulty-grid" class="difficulty-grid"></div>
         </div>
+        <div class="mode-picker" aria-label="游玩模式">
+          <span class="mode-label">模式</span>
+          <div id="mode-grid" class="mode-grid"></div>
+        </div>
         <div class="menu-actions">
           <button id="btn-start" class="btn btn-primary">开始</button>
+          <button id="btn-load-run" class="btn btn-ghost" type="button">读取存档</button>
           <button id="btn-preview" class="btn btn-ghost" type="button">技能预览</button>
           <button id="btn-meta" class="btn btn-ghost" type="button">命运殿堂</button>
           <button id="btn-pip-menu" class="btn btn-ghost" type="button">小窗模式</button>
@@ -133,6 +138,7 @@
       </div>
       <p id="preview-detail" class="preview-detail"></p>
       <div id="preview-skills" class="preview-skills"></div>
+      <div id="preview-elements" class="preview-elements"></div>
     </div>
   </section>
   <!-- ===== 选职业 ===== -->
@@ -258,6 +264,33 @@
     </div>
   </section>
 
+  <!-- ===== 技能卷轴拼装 ===== -->
+  <section id="screen-assembly" class="screen">
+    <div class="panel-shell is-wide assembly-shell">
+      <header class="panel-head">
+        <h2 id="assembly-title">技能卷轴拼装</h2>
+        <p id="assembly-note">逐池选择词条；形态不适用词条会在施放时自然跳过</p>
+      </header>
+      <div class="assembly-body">
+        <aside class="assembly-slots">
+          <h4 class="panel-title">技能槽</h4>
+          <div id="assembly-slot-list" class="assembly-slot-list"></div>
+        </aside>
+        <main id="assembly-pools" class="assembly-pools"></main>
+        <aside class="assembly-preview">
+          <h4 class="panel-title">实时预览</h4>
+          <div id="assembly-preview-card" class="assembly-preview-card"></div>
+          <div id="assembly-budget" class="assembly-budget"></div>
+        </aside>
+      </div>
+      <footer class="panel-actions">
+        <button id="assembly-confirm" class="btn btn-primary" type="button">确认拼装</button>
+        <button id="assembly-cancel" class="btn btn-ghost" type="button">取消</button>
+        <button id="assembly-discard" class="btn btn-ghost" type="button">丢弃卷轴</button>
+      </footer>
+    </div>
+  </section>
+
   <!-- ===== 暂停（含完整构筑面板） ===== -->
   <section id="screen-pause" class="screen">
     <div class="panel-shell is-wide pause-shell">
@@ -285,6 +318,7 @@
       </div>
       <footer class="panel-actions">
         <button id="btn-resume" class="btn btn-primary">继续</button>
+        <button id="btn-save-run" class="btn btn-ghost" type="button">存档</button>
         <button id="btn-pause-pip" class="btn btn-ghost" type="button">小窗继续</button>
         <button id="btn-pause-restart" class="btn btn-ghost">重新开始</button>
         <button id="btn-pause-menu" class="btn btn-ghost">回主菜单</button>
@@ -344,6 +378,7 @@
 <script src="src/crate.js"></script>
 <script src="src/wall.js"></script>
 <script src="src/projectile.js"></script>
+<script src="src/assembly.js"></script>
 <script src="src/skill.js"></script>
 <script src="src/reward.js"></script>
 <script src="src/ui.js"></script>

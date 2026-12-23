@@ -35,7 +35,9 @@ RG.player = (function () {
       },
       add: { maxHp: 0, atk: 0, defense: 0, crit: 0, critDmg: 0, atkSpeed: 0, moveSpeed: 0, range: 0, dodge: 0, lifesteal: 0, regen: 0, regenPct: 0, maxMana: 0, cdr: 0, atkPct: 0, maxHpPct: 0 },
       mults: { maxHp: 1, atk: 1, moveSpeed: 1, atkSpeed: 1, range: 1, skillDmg: 1 },
-      flags: { reflect: 0, revive: 0, execute: 0, onHitSlow: 0, goldMult: 1, expMult: 1, damageTaken: 1, curseDamageTaken: 1, healingReceived: 1, manaRegen: 0, reroll: 0, shieldBlock: 0, shieldArc: 0, doubleShot: 0, arcaneEcho: 0, atkPerCurse: 0, atkPerCurseCurve: 0, cleanseHealPct: 0, goldPerCurse: 0, maxHpPerCurse: 0, curseVeil: 0, lowHpAtk: 0, lowHpThreshold: 0.4, killAtkSpeed: 0, killAtkDuration: 4, killStackMax: 5, manaOnSkillHit: 0 },
+      flags: { reflect: 0, revive: 0, execute: 0, onHitSlow: 0, goldMult: 1, expMult: 1, caravanBuyMult: 1, caravanSellMult: 1, rageGainMult: 1, comboDurationMult: 1, damageTaken: 1, curseDamageTaken: 1, healingReceived: 1, manaRegen: 0, reroll: 0, skillDmg: 1, curseBless: 0, collectibleCap: 0, shieldBlock: 0, shieldArc: 0, doubleShot: 0, arcaneEcho: 0, atkPerCurse: 0, atkPerCurseCurve: 0, cleanseHealPct: 0, goldPerCurse: 0, maxHpPerCurse: 0, curseVeil: 0, lowHpAtk: 0, lowHpThreshold: 0.4, killAtkSpeed: 0, killAtkDuration: 4, killStackMax: 5, manaOnSkillHit: 0 },
+      elementAffinity: null,
+      elementWind: { timer: 0 },
       stats: {},
       levelHp: 0,
       eventMaxHp: 0,
@@ -53,6 +55,7 @@ RG.player = (function () {
       vel: { x: 0, y: 0 },
       facing: -Math.PI / 2,   // 最近一次移动 / 攻击朝向；战士盾牌格挡按它判断正面
       attackTimer: 0,
+      nextAttackCrit: false,
       iframe: 0,
       buff: { atkMult: 1, timer: 0 },
       guardTimer: 0,
@@ -62,6 +65,8 @@ RG.player = (function () {
       suppress: null,      // 重装统领「重力锁链」：临时压低攻速 / 移速 / 暴击
       killSpeedStacks: 0,  // 掠食本能：击杀叠层
       killSpeedTimer: 0,   // 掠食本能：叠层剩余时间
+      killGrowth: {},      // 击杀成长藏品：藏品 id -> 持有期间累计击杀数
+      adrenalineTimer: 0,  // 肾上腺素：剩余衰减时间（秒），0 表示未激活
       windup: null,        // { timer, total, id, dir }：冲撞类技能的前摇
       comet: null,         // { timer, angle, cd, x, y }：环绕彗星
       comboTimer: 0,
@@ -90,6 +95,7 @@ RG.player = (function () {
     manaRegen_add: 'manaRegen', reroll_add: 'reroll',
     shieldBlock: 'shieldBlock', shieldArc: 'shieldArc',
     doubleShot: 'doubleShot', arcaneEcho: 'arcaneEcho',
+    collectibleCap: 'collectibleCap',
     atkPerCurse: 'atkPerCurse', atkPerCurseCurve: 'atkPerCurseCurve', cleanseHealPct: 'cleanseHealPct',
     goldPerCurse: 'goldPerCurse', maxHpPerCurse: 'maxHpPerCurse',
     lowHpAtk: 'lowHpAtk', lowHpThreshold: 'lowHpThreshold',
@@ -99,12 +105,15 @@ RG.player = (function () {
   /* 这几个是“阈值 / 上限”类配置，被动效果应覆盖默认值，不能累加 */
   const SPECIAL_SET = {
     lowHpThreshold: 'lowHpThreshold', killAtkDuration: 'killAtkDuration',
-    killStackMax: 'killStackMax', shieldArc: 'shieldArc'
+    killStackMax: 'killStackMax', shieldArc: 'shieldArc',
+    collectibleCap: 'collectibleCap'
   };
   /* 这几个旗标本身是倍率，必须乘算，不能当成加法字段 */
   const SPECIAL_MULT = {
     damageTaken_mult: 'damageTaken', skillDmg_mult: 'skillDmg',
-    exp_mult: 'expMult', gold_mult: 'goldMult'
+    exp_mult: 'expMult', gold_mult: 'goldMult',
+    caravanBuy_mult: 'caravanBuyMult', caravanSell_mult: 'caravanSellMult',
+    rageGain_mult: 'rageGainMult', comboDuration_mult: 'comboDurationMult'
   };
 
   function clampPassiveLv(lv) {
@@ -158,12 +167,15 @@ RG.player = (function () {
     const add = {};
     ADD_KEYS.forEach(function (k) { add[k] = p.add[k] || 0; });
     const mult = { maxHp: 1, atk: 1, defense: 1, moveSpeed: 1, atkSpeed: 1, range: 1 };
-    const flags = { reflect: 0, revive: 0, execute: 0, onHitSlow: 0, goldMult: 1, expMult: 1, damageTaken: 1, curseDamageTaken: 1, healingReceived: 1, manaRegen: 0, reroll: 0, skillDmg: 1, curseBless: 0, shieldBlock: 0, shieldArc: 0, doubleShot: 0, arcaneEcho: 0, atkPerCurse: 0, atkPerCurseCurve: 0, cleanseHealPct: 0, goldPerCurse: 0, maxHpPerCurse: 0, curseVeil: 0, lowHpAtk: 0, lowHpThreshold: 0.4, killAtkSpeed: 0, killAtkDuration: 4, killStackMax: 5, manaOnSkillHit: 0 };
+    const flags = { reflect: 0, revive: 0, execute: 0, onHitSlow: 0, goldMult: 1, expMult: 1, caravanBuyMult: 1, caravanSellMult: 1, rageGainMult: 1, comboDurationMult: 1, damageTaken: 1, curseDamageTaken: 1, healingReceived: 1, manaRegen: 0, reroll: 0, skillDmg: 1, curseBless: 0, collectibleCap: 0, shieldBlock: 0, shieldArc: 0, doubleShot: 0, arcaneEcho: 0, atkPerCurse: 0, atkPerCurseCurve: 0, cleanseHealPct: 0, goldPerCurse: 0, maxHpPerCurse: 0, curseVeil: 0, lowHpAtk: 0, lowHpThreshold: 0.4, killAtkSpeed: 0, killAtkDuration: 4, killStackMax: 5, manaOnSkillHit: 0 };
 
     function applyEffects(effects) {
       if (!effects) return;
       Object.keys(effects).forEach(function (k) {
         const v = effects[k];
+        /* 肾上腺素是对象值配置（阈值 / 幅度 / 时长），与 killGrowth 一样不做加减乘合并。
+           每次 recalc 从空 flags 重建，藏品被清空后自然失效。 */
+        if (k === 'adrenaline') { flags.adrenaline = v; return; }
         if (SPECIAL_MULT[k]) { flags[SPECIAL_MULT[k]] *= v; return; }
         if (SPECIAL_SET[k]) { flags[SPECIAL_SET[k]] = v; return; }
         if (SPECIAL[k]) { flags[SPECIAL[k]] += v; return; }
@@ -181,7 +193,7 @@ RG.player = (function () {
       });
     }
 
-    /* 合成后的「命运翻转」自带翻转效果；破碎的怀表本身没有任何效果。 */
+    /* 合成后的「超越生死」自带诅咒翻转效果。 */
     const curseBless = p.collectibles.some(function (it) {
       return it.effects && it.effects.curseBless;
     });
@@ -191,13 +203,32 @@ RG.player = (function () {
     p.collectibles.forEach(function (it) { applyEffects(effectiveCollectibleEffects(it, curseBless)); });
     p.curses.forEach(function (it) { applyEffects(effectiveCurseEffects(it, curseBless, curseVeil)); });
     p.passives.forEach(function (it) { applyEffects(effectivePassiveEffects(it, passiveLevel(p, it))); });
+    /* 击杀成长藏品：按「当前持有」与持有期间的累计击杀数重算。
+       计数存在玩家状态而非配置对象上，藏品被出售 / 清空时加成自动回退。 */
+    if (p.killGrowth) {
+      p.collectibles.forEach(function (it) {
+        const eff = effectiveCollectibleEffects(it, curseBless);
+        const g = eff && eff.killGrowth;
+        const n = g ? (p.killGrowth[it.id] || 0) : 0;
+        if (!g || !n) return;
+        if (g.maxHp) add.maxHp += g.maxHp * n;
+        if (g.defense) add.defense += g.defense * n;
+        if (g.atk) add.atk += g.atk * n;
+      });
+    }
     /* 对局特性「诅咒侵蚀」：每层诅咒使受到伤害 +2%、生命回复效果 -2%。
        受伤倍率按独立乘区叠加，避免和藏品 / 诅咒的 damageTaken_mult 做加法歧义；
-       回复倍率下限 0，超过 50 层后不再产生负数治疗。 */
+       合成藏品会逐层反转这两项效果。 */
     const curseBurden = RG.CFG.curseBurden || {};
     const curseLayers = Math.max(0, p.curseStacks || 0);
-    const burdenTaken = 1 + Math.max(0, curseBurden.damageTakenPerStack || 0) * curseLayers;
-    const burdenHealing = Math.max(0, 1 - Math.max(0, curseBurden.healingPerStack || 0) * curseLayers);
+    const burdenTakenPerStack = Math.max(0, curseBurden.damageTakenPerStack || 0);
+    const burdenHealingPerStack = Math.max(0, curseBurden.healingPerStack || 0);
+    const burdenTaken = curseBless
+      ? Math.max(0, 1 - burdenTakenPerStack * curseLayers)
+      : 1 + burdenTakenPerStack * curseLayers;
+    const burdenHealing = curseBless
+      ? 1 + burdenHealingPerStack * curseLayers
+      : Math.max(0, 1 - burdenHealingPerStack * curseLayers);
     flags.curseDamageTaken = burdenTaken;
     flags.healingReceived = burdenHealing;
     flags.damageTaken *= burdenTaken;
@@ -305,6 +336,7 @@ RG.player = (function () {
   /* 单条诅咒效果的原始正负：1 正 / -1 负 / 0 中立 */
   function curseEffectPolarity(k, v) {
     if (k === 'curseBless') return 0;
+    if (k === 'caravanBuy_mult') return v < 1 ? 1 : (v > 1 ? -1 : 0);
     if (k.slice(-5) === '_mult') {
       if (k === 'damageTaken_mult') return v < 1 ? 1 : (v > 1 ? -1 : 0);
       return v > 1 ? 1 : (v < 1 ? -1 : 0);
@@ -336,7 +368,7 @@ RG.player = (function () {
     return !!(item && item.effects);
   }
 
-  /* 命运翻转：只翻转诅咒的负面效果；无咒面纱单独存在时直接无视负面。
+  /* 超越生死：只翻转诅咒的负面效果；无咒面纱单独存在时直接无视负面。
      两者同时存在时，负面先被面纱无视，不再产生“翻转后的收益”。 */
   function effectiveCurseEffects(item, blessed, veil) {
     if (!item || !item.effects) return null;
@@ -356,6 +388,7 @@ RG.player = (function () {
      该过滤同时兼容旧存档与旧数据，避免逐条漏改。 */
   function collectibleEffectPolarity(k, v) {
     if (k === 'collectibleBless') return 0;
+    if (k === 'caravanBuy_mult') return v < 1 ? 1 : (v > 1 ? -1 : 0);
     if (k === 'noNaturalRegen') return -1;
     if (k === 'clearCollectibles' || k === 'curseBless' || k === 'fullHeal') return 0;
     if (k.slice(-5) === '_mult') {
@@ -383,6 +416,9 @@ RG.player = (function () {
   /* ---------- 资源 ---------- */
   function addResource(p, kind, amount) {
     if (p.resource.type !== kind) return;
+    if (kind === 'rage' && amount > 0) {
+      amount *= p.flags && typeof p.flags.rageGainMult === 'number' ? p.flags.rageGainMult : 1;
+    }
     p.resource.cur = U.clamp(p.resource.cur + amount, 0, p.resource.max);
   }
 
@@ -431,19 +467,37 @@ RG.player = (function () {
     return p.resource.cur - before;
   }
 
-  /* 被动「掠食本能」：击杀后短时间叠加攻速，最多 5 层 */
+  /* 击杀统一入口：
+     - 被动「掠食本能」：击杀后短时间叠加攻速，最多 5 层
+     - 击杀成长藏品：累计持有期间的击杀数，属性在 recalc 中按当前持有状态重算 */
   function onKill(p, enemy) {
-    if (!p || p.dead || !p.flags || !p.flags.killAtkSpeed) return 0;
-    p.killSpeedStacks = Math.min(p.flags.killStackMax || 5, (p.killSpeedStacks || 0) + 1);
-    p.killSpeedTimer = p.flags.killAtkDuration || 4;
-    if (p.killSpeedStacks >= (p.flags.killStackMax || 5)) {
-      RG.fx.text(p.pos.x, p.pos.y - 42, '掠食 ' + p.killSpeedStacks + ' 层', RG.PAL.rage, 13, true);
+    if (!p || p.dead || !p.flags) return 0;
+    if (RG.Assembly && RG.Assembly.triggerPassive) RG.Assembly.triggerPassive(p, RG.game, 'kill');
+    let stacks = 0;
+    if (p.flags.killAtkSpeed) {
+      p.killSpeedStacks = Math.min(p.flags.killStackMax || 5, (p.killSpeedStacks || 0) + 1);
+      p.killSpeedTimer = p.flags.killAtkDuration || 4;
+      stacks = p.killSpeedStacks;
+      if (p.killSpeedStacks >= (p.flags.killStackMax || 5)) {
+        RG.fx.text(p.pos.x, p.pos.y - 42, '掠食 ' + p.killSpeedStacks + ' 层', RG.PAL.rage, 13, true);
+      }
     }
-    return p.killSpeedStacks;
+    let grown = 0;
+    (p.collectibles || []).forEach(function (it) {
+      if (!it.effects || !it.effects.killGrowth) return;
+      if (!p.killGrowth) p.killGrowth = {};
+      p.killGrowth[it.id] = (p.killGrowth[it.id] || 0) + 1;
+      grown++;
+    });
+    if (grown) recalc(p);
+    return stacks;
   }
 
   /* ---------- 移动 / 状态 ---------- */
   function update(p, dt, game) {
+    if (p.elementWind && p.elementWind.timer > 0) {
+      p.elementWind.timer = Math.max(0, p.elementWind.timer - dt);
+    }
     /* 增益计时 */
     if (p.buff.timer > 0) {
       p.buff.timer -= dt;
@@ -455,6 +509,7 @@ RG.player = (function () {
       p.killSpeedTimer = Math.max(0, p.killSpeedTimer - dt);
       if (p.killSpeedTimer === 0) { p.killSpeedStacks = 0; }
     }
+    if (p.adrenalineTimer > 0) p.adrenalineTimer = Math.max(0, p.adrenalineTimer - dt);
     if (p.guardTimer > 0) {
       p.guardTimer = Math.max(0, p.guardTimer - dt);
       if (p.guardTimer === 0) p.guardPct = 0;
@@ -518,7 +573,10 @@ RG.player = (function () {
       /* 捕兽夹：短暂定身 */
       p.vel.x = 0; p.vel.y = 0;
     } else if (axis && axis.active) {
-      const move = p.stats.moveSpeed * (p.slowTimer > 0 ? Math.max(0.1, 1 - p.slowPct) : 1);
+      const affinityMove = p.elementWind && p.elementWind.timer > 0
+        ? 1 + (p.elementWind.moveSpeedPct || 0) : 1;
+      const move = p.stats.moveSpeed * adrenalineMoveMult(p) * affinityMove *
+        (p.slowTimer > 0 ? Math.max(0.1, 1 - p.slowPct) : 1);
       p.vel.x = axis.x * move;
       p.vel.y = axis.y * move;
       if (RG.wall) RG.wall.moveCircle(p, p.vel.x * dt, p.vel.y * dt, RG.CFG.playerRadius, game);
@@ -539,7 +597,7 @@ RG.player = (function () {
     if (p.attackTimer <= 0 && !p.dead) {
       const fired = autoAttack(p, game);
       const killSpeed = 1 + (p.killSpeedStacks || 0) * (p.flags.killAtkSpeed || 0);
-      p.attackTimer = fired ? (1 / (p.stats.atkSpeed * killSpeed)) : 0.08;
+      p.attackTimer = fired ? (1 / (p.stats.atkSpeed * killSpeed * adrenalineAtkMult(p))) : 0.08;
     }
   }
 
@@ -573,7 +631,8 @@ RG.player = (function () {
     p.facing = dir;
 
     /* 弓箭满连击：本次必暴击并清空 */
-    let forceCrit = false;
+    let forceCrit = !!p.nextAttackCrit;
+    p.nextAttackCrit = false;
     if (p.resource.type === 'combo' && p.resource.cur >= RG.CFG.critComboFull) {
       forceCrit = true;
       p.resource.cur = 0;
@@ -686,11 +745,32 @@ RG.player = (function () {
     return true;
   }
 
+  /* 肾上腺素：单次重击后 3 秒线性衰减的移速 / 攻速增益。
+     不进 recalc，而是作为独立乘区在移动 / 普攻间隔的使用点计算：
+     ① 不被属性软上限（移速 ×1.30、攻速 cap）截断；② 面板显示的仍是基础值；
+     ③ 藏品被清空时 flags.adrenaline 随 recalc 消失，增益立即归零。 */
+  function adrenalineFactor(p) {
+    const cfg = p && p.flags && p.flags.adrenaline;
+    if (!cfg || !(p.adrenalineTimer > 0)) return 0;
+    const total = Math.max(0.01, Number(cfg.duration) || 3);
+    return Math.max(0, Math.min(1, p.adrenalineTimer / total));
+  }
+  function adrenalineMoveMult(p) {
+    const cfg = p && p.flags && p.flags.adrenaline;
+    return 1 + (cfg ? (Number(cfg.moveSpeed) || 0) : 0) * adrenalineFactor(p);
+  }
+  function adrenalineAtkMult(p) {
+    const cfg = p && p.flags && p.flags.adrenaline;
+    return 1 + (cfg ? (Number(cfg.atkSpeed) || 0) : 0) * adrenalineFactor(p);
+  }
+
   function takeDamage(p, rawAtk, game, source) {
     if (p.dead || p.iframe > 0) return 0;
 
     /* 闪避判定在伤害前 */
-    if (U.chance(p.stats.dodge)) {
+    const windDodge = p.elementWind && p.elementWind.timer > 0 ? (p.elementWind.dodgePct || 0) : 0;
+    const dodge = Math.min(RG.CFG.caps.dodge || 0.6, p.stats.dodge + windDodge);
+    if (U.chance(dodge)) {
       RG.fx.text(p.pos.x, p.pos.y - 24, 'MISS', RG.PAL.sub, 15, true);
       RG.audio.play('dodge');
       return 0;
@@ -714,6 +794,16 @@ RG.player = (function () {
     }
 
     p.stats.hp -= dmg;
+    if (dmg > 0 && RG.Assembly && RG.Assembly.triggerPassive) {
+      RG.Assembly.triggerPassive(p, game, 'damaged');
+    }
+    /* 肾上腺素：按「实际扣掉的血」判定，格挡 / 护盾 / 减伤后的小额擦伤不会触发。
+       重复触发只把计时器刷满，不叠层，避免高频弹幕让它常驻满值。 */
+    const adr = p.flags && p.flags.adrenaline;
+    if (adr && dmg >= p.stats.maxHp * (Number(adr.hpPct) || 0.1)) {
+      p.adrenalineTimer = Number(adr.duration) || 3;
+      RG.fx.text(p.pos.x, p.pos.y - 38, '肾上腺素', RG.PAL.rage, 13, true);
+    }
     /* 奥术畸体词条：命中玩家时额外烧掉一部分当前资源 */
     if (source && source.bossDef && source.bossDef.resourceBurn && dmg > 0 && p.resource) {
       const rb = source.bossDef.resourceBurn;
@@ -756,13 +846,78 @@ RG.player = (function () {
     return dmg;
   }
 
+  function onAffinitySkillCast(p, def, game) {
+    if (RG.Assembly && RG.Assembly.triggerPassive) RG.Assembly.triggerPassive(p, game, 'skill_cast');
+    const affinity = p && p.elementAffinity && p.elementAffinity.id;
+    if (affinity !== 'wind') return;
+    const cfg = RG.CFG.elements.wind;
+    p.elementWind = {
+      timer: cfg.dur,
+      moveSpeedPct: cfg.moveSpeedPct,
+      dodgePct: cfg.dodgePct
+    };
+    const bonusSkills = cfg.bonusSkills || {};
+    if (bonusSkills[def.id] === 'iframe' && cfg.iframeBonus > 0) {
+      p.iframe = Math.min(2, (p.iframe || 0) + cfg.iframeBonus);
+    }
+    if (game) {
+      RG.fx.ring(p.pos.x, p.pos.y, 52, RG.ELEMENTS.wind.color);
+      RG.fx.text(p.pos.x, p.pos.y - 42, '疾风 ' + cfg.dur + 's', RG.ELEMENTS.wind.color, 14, true);
+    }
+  }
+
+  function applyAffinityHit(p, target, game, opts, applied) {
+    const affinity = p && p.elementAffinity && p.elementAffinity.id;
+    if (!affinity || !target || !game || !applied || opts.noAffinity || target.crate || target.wallPiece) return;
+    const cfg = RG.CFG.elements[affinity];
+    if (!cfg) return;
+    const power = opts.skill ? Math.max(0.5, Math.min(3, opts.skillPower || 1)) : 1;
+    const hitElement = opts.element || (opts.skill ? (p._skillElement || 'physical') : 'physical');
+    const sameMageElement = p.classId === 'mage' && opts.skill &&
+      hitElement === affinity && RG.ELEMENTS[affinity];
+    if (sameMageElement && affinity !== 'fire') return;
+    if (affinity === 'frost') {
+      RG.enemy.applySlow(target, cfg.slowPct, cfg.slowDur);
+    } else if (affinity === 'fire') {
+      if (!sameMageElement && !target.dead) {
+        RG.enemy.applyBurn(target, Math.max(1, Math.round(p.stats.atk * cfg.burnDpsPct * power)), cfg.burnDur);
+      }
+      if (opts.skill && opts.area && opts.areaRadius > 0) {
+        game.elementZones = game.elementZones || [];
+        game.elementZones.push({
+          kind: 'fire', x: target.pos.x, y: target.pos.y,
+          radius: opts.areaRadius, dps: p.stats.atk * cfg.groundDpsPct * power,
+          interval: cfg.groundInterval, tick: cfg.groundInterval,
+          timer: cfg.groundDur, ownerId: p.id, dead: false
+        });
+        while (game.elementZones.length > 40) game.elementZones.shift();
+      }
+      RG.fx.ring(target.pos.x, target.pos.y, cfg.splashRadius, RG.ELEMENTS.fire.color);
+      if (!sameMageElement) {
+        game.enemies.forEach(function (enemy) {
+          if (enemy === target || enemy.dead || U.dist(target.pos.x, target.pos.y, enemy.pos.x, enemy.pos.y) > cfg.splashRadius + enemy.r) return;
+          RG.combat.dealDamage(p, enemy, cfg.splashMult, game, {
+            skill: !!opts.skill, skillPower: opts.skillPower || 1,
+            element: 'fire', color: RG.ELEMENTS.fire.color, noAffinity: true
+          });
+        });
+      }
+    } else if (affinity === 'poison') {
+      if (!target.dead) RG.enemy.applyPoison(target, Math.max(1, Math.round(p.stats.atk * cfg.dpsPct * power)), cfg.dur);
+    } else if (affinity === 'lightning' && RG.skill && RG.skill.triggerAffinityChain) {
+      RG.skill.triggerAffinityChain(game, target, cfg, opts);
+    }
+  }
+
   return {
     roll: roll, create: create, recalc: recalc, update: update,
     autoAttack: autoAttack, meleeSwing: meleeSwing, nearestEnemy: nearestEnemy,
     takeDamage: takeDamage, heal: heal, addResource: addResource, isLowMana: isLowMana,
     applySlow: applySlow, applySuppression: applySuppression, onGainExp: onGainExp, onKill: onKill, effectiveCurseEffects: effectiveCurseEffects,
+    adrenalineFactor: adrenalineFactor, adrenalineMoveMult: adrenalineMoveMult, adrenalineAtkMult: adrenalineAtkMult,
     passiveLevel: passiveLevel, passivePower: passivePower, effectivePassiveEffects: effectivePassiveEffects,
-    curseSwapEnabled: curseSwapEnabled, effectiveCollectibleEffects: effectiveCollectibleEffects, gainCurse: gainCurse, cleanseCurse: cleanseCurse
+    curseSwapEnabled: curseSwapEnabled, effectiveCollectibleEffects: effectiveCollectibleEffects, gainCurse: gainCurse, cleanseCurse: cleanseCurse,
+    applyAffinityHit: applyAffinityHit, onAffinitySkillCast: onAffinitySkillCast
   };
 })();
 
@@ -776,9 +931,19 @@ RG.combat = (function () {
     if (!target || target.dead) return 0;
 
     const isSkill = !!opts.skill;
-    const element = opts.element || (isSkill ? (p._skillElement || 'physical') : 'physical');
+    const requestedElement = opts.element || (isSkill ? (p._skillElement || 'physical') : 'physical');
+    let element = requestedElement;
+    const affinity = p.elementAffinity && p.elementAffinity.id;
+    const basicAffinityHit = !isSkill && requestedElement === 'physical' && affinity &&
+      RG.ELEMENT_AFFINITY_ORDER.indexOf(affinity) >= 0 && !opts.noAffinity &&
+      !target.crate && !target.wallPiece;
+    if (element === 'physical' && affinity && !basicAffinityHit && !target.crate && !target.wallPiece &&
+        RG.ELEMENT_ORDER.indexOf(affinity) >= 0 &&
+        (p.classId !== 'mage' || !isSkill)) {
+      element = affinity;
+    }
     const skillPower = typeof opts.skillPower === 'number' ? opts.skillPower : (p._skillPower || 1);
-    /* 全局增伤：战吼等增益；技能额外吃 skillDmg、单体技能等级倍率与低法力惩罚 */
+    /* 技能额外吃 skillDmg、单体技能等级倍率与低法力惩罚 */
     let global = p.buff.timer > 0 ? p.buff.atkMult : 1;
     /* 战斗恍惚：低血量时提升攻击力，实时读取生命比例 */
     if (p.flags.lowHpAtk > 0 && p.stats.hp <= p.stats.maxHp * (p.flags.lowHpThreshold || 0.4)) {
@@ -787,6 +952,10 @@ RG.combat = (function () {
     if (isSkill) {
       global *= p.flags.skillDmg * skillPower;
       if (RG.player.isLowMana(p)) global *= 0.7;
+      if (p.elementAffinity && p.elementAffinity.id === 'curse') {
+        const curseCfg = RG.CFG.elements.curse;
+        global *= 1 + Math.min(curseCfg.damageCapPct, (p.curseStacks || 0) * curseCfg.damagePerStackPct);
+      }
     }
     /* 元素克制：弱点 x1.25，抗性 x0.75，其余 x1；物理中立 */
     global *= RG.elementMultiplier(target, element);
@@ -797,7 +966,8 @@ RG.combat = (function () {
     const armorBreak = (target.armorBreakTimer > 0 ? (target.armorBreakPct || 0) : 0);
     const def = rawDef * (1 - armorBreak);
     const defReduce = def / (def + RG.CFG.defenseK);
-    const crit = opts.forceCrit || U.chance(p.stats.crit);
+    const crit = typeof opts.critOverride === 'boolean'
+      ? opts.critOverride : (opts.forceCrit || U.chance(p.stats.crit));
     const critMul = crit ? p.stats.critDmg : 1;
 
     let dmg = Math.max(1, U.round(p.stats.atk * mult * (1 - defReduce) * critMul * global));
@@ -809,38 +979,60 @@ RG.combat = (function () {
     }
 
     /* 处刑：低血直接斩杀 */
-    if (p.flags.execute > 0 && (target.hp / target.maxHp) < p.flags.execute) {
+    let executeThreshold = p.flags.execute || 0;
+    if (isSkill && p.elementAffinity && p.elementAffinity.id === 'curse' &&
+        !target.boss && !target.elite && !target.corrupt && !target.executeImmune) {
+      executeThreshold = Math.max(executeThreshold, RG.CFG.elements.curse.executeThreshold);
+    }
+    if (executeThreshold > 0 && (target.hp / target.maxHp) < executeThreshold) {
       dmg = Math.max(dmg, Math.ceil(target.hp));
       RG.fx.text(target.pos.x, target.pos.y - 30, '处决', RG.PAL.legend, 18, true);
     }
 
     /* 弓箭连击层数 / 近战怒气 */
-    if (p.resource.type === 'combo') { p.resource.cur = Math.min(p.resource.max, p.resource.cur + 1); p.comboTimer = RG.CFG.comboDecay; }
-    if (p.resource.type === 'rage') RG.player.addResource(p, 'rage', 8);
+    if (!opts.bonusHit && p.resource.type === 'combo') {
+      p.resource.cur = Math.min(p.resource.max, p.resource.cur + 1);
+      p.comboTimer = RG.CFG.comboDecay * (p.flags.comboDurationMult || 1);
+    }
+    if (!opts.bonusHit && p.resource.type === 'rage') RG.player.addResource(p, 'rage', 8);
 
     /* 命中减速（冰霜之心） */
-    if (p.flags.onHitSlow > 0 && target.applySlow) target.applySlow(p.flags.onHitSlow, 1);
+    if (!opts.bonusHit && p.flags.onHitSlow > 0 && target.applySlow) target.applySlow(p.flags.onHitSlow, 1);
 
     const elemDef = RG.ELEMENTS[element];
-    const hitColor = opts.color || (element !== 'physical' && elemDef ? elemDef.color : (crit ? RG.PAL.gold : RG.PAL.text));
+    const hitColor = elemDef ? elemDef.color : RG.PAL.text;
+    const sameMageElement = isSkill && p.classId === 'mage' && affinity && element === affinity;
     const actualDmg = RG.enemy.hit(target, dmg, game, {
       crit: crit, color: hitColor, silent: opts.silent,
       melee: !!opts.melee || (isSkill && p.classId === 'melee'),
       fromX: p.pos.x, fromY: p.pos.y, attacker: p, skill: isSkill,
-      element: element, skillPower: skillPower
+      fromBurn: !!opts.fromBurn, fromPoison: !!opts.fromPoison, fromReflect: !!opts.fromReflect,
+      element: element, skillPower: skillPower,
+      statusPower: skillPower * (sameMageElement ? 1.25 : 1)
     }) || 0;
+    if (RG.player.applyAffinityHit) RG.player.applyAffinityHit(p, target, game, opts, actualDmg);
+
+    let affinityDmg = 0;
+    const affinityDamagePct = RG.CFG.elements.basicAttackDamagePct || 0;
+    if (basicAffinityHit && affinityDamagePct > 0 && actualDmg > 0 && !target.dead) {
+      affinityDmg = RG.combat.dealDamage(p, target, mult * affinityDamagePct, game, {
+        element: affinity, critOverride: crit, bonusHit: true, noAffinity: true,
+        silent: opts.silent, melee: opts.melee
+      }) || 0;
+    }
 
     /* 吸血：只按目标真正掉掉的血量计算，过杀部分不回血；
        结算系数 0.5 会把面板吸血再打个对折，避免高伤技能一口吸满 */
-    if (p.stats.lifesteal > 0 && !opts.noLifesteal && actualDmg > 0) {
-      RG.player.heal(p, actualDmg * (RG.CFG.lifestealFactor || 0.5) * p.stats.lifesteal);
+    const totalDamage = actualDmg + affinityDmg;
+    if (p.stats.lifesteal > 0 && !opts.noLifesteal && totalDamage > 0) {
+      RG.player.heal(p, totalDamage * (RG.CFG.lifestealFactor || 0.5) * p.stats.lifesteal);
     }
     /* 法力回馈：技能每命中一个敌人回复固定法力 */
     if (isSkill && p.flags.manaOnSkillHit > 0 && target !== p) {
       RG.player.addResource(p, 'mana', p.flags.manaOnSkillHit);
     }
-    if (RG.enemy.damageHazards && !target.crate) RG.enemy.damageHazards(game, p, dmg);
-    return actualDmg;
+    if (!opts.bonusHit && RG.enemy.damageHazards && !target.crate) RG.enemy.damageHazards(game, p, dmg);
+    return totalDamage;
   }
 
   return { dealDamage: dealDamage };

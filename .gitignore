@@ -1,2 +1,7 @@
+.workbuddy
+
 *.zip
 *.xlsx
+art/*
+balance-audit/*
+sheets/*

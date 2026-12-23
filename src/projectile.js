@@ -156,33 +156,12 @@ RG.proj = (function () {
     pr.element = opts.element || p._skillElement || 'physical';
     pr.skillPower = opts.skillPower || p._skillPower || 1;
     if (opts.splash) pr.splash = opts.splash;
-    if (opts.poison) { pr.poison = opts.poison; pr.poisonDur = opts.poisonDur || 5; }
-    if (opts.freeze) { pr.freeze = opts.freeze; pr.freezeDur = opts.freezeDur || 1.5; }
     pr.color = p.cls.color;
     pr.len = 22;
     if (opts.rangeScale) {
       pr.life *= opts.rangeScale;
       pr.rangeScale = opts.rangeScale;
     }
-    game.projectiles.push(pr);
-    return pr;
-  }
-
-  /* 法师「波动魔弹」：正弦飞行、可穿透多个目标 */
-  function spawnWaveBolt(p, game, dir, mult, opts) {
-    opts = opts || {};
-    const pr = base(p, p.pos.x + Math.cos(dir) * 16, p.pos.y + Math.sin(dir) * 16, dir, 460, 'wave');
-    pr.owner = 'player';
-    pr.mult = mult;
-    pr.pierce = true;
-    pr.maxPierce = opts.pierce || 2;
-    pr.isSkill = true;
-    pr.element = opts.element || p._skillElement || 'physical';
-    pr.skillPower = opts.skillPower || p._skillPower || 1;
-    pr.color = RG.PAL.mana;
-    pr.r = 8;
-    pr.life = 2.8;
-    setPath(pr, { path: 'sine', amp: opts.amp || 26, wavelength: opts.wavelength || 150, phase: opts.phase || 0 });
     game.projectiles.push(pr);
     return pr;
   }
@@ -279,6 +258,7 @@ RG.proj = (function () {
     const pr = base(p, p.pos.x + Math.cos(dir) * 18, p.pos.y + Math.sin(dir) * 18, dir, speed, 'hunting');
     pr.owner = 'player';
     pr.mult = mult;
+    pr.falloff = typeof opts.falloff === 'number' ? opts.falloff : 1;
     pr.pierce = true;
     pr.hunting = true;
     pr.maxPierce = maxHits;
@@ -322,7 +302,9 @@ RG.proj = (function () {
   /* Boss 通用敌方弹体：可指定速度 / 倍率 / 追踪 / 颜色 */
   function spawnEnemyProjectile(e, game, dir, opts) {
     opts = opts || {};
-    const speed = opts.speed || (e.type === 'mage' ? 300 : 380);
+    /* 普通远程小怪普攻弹速：弓箭类读提速后的配置值，术士保持原速不变。
+     * Boss / 商队技能弹体均显式传 opts.speed，不走这条默认分支。 */
+    const speed = opts.speed || (e.type === 'mage' ? RG.CFG.enemyCastSpeed : RG.CFG.enemyArrowSpeed);
     const offset = opts.offset || 0;
     const pr = base(e, e.pos.x + Math.cos(dir) * (e.r + 4 + offset), e.pos.y + Math.sin(dir) * (e.r + 4 + offset), dir, speed, 'enemy');
     pr.owner = 'enemy';
@@ -369,7 +351,8 @@ RG.proj = (function () {
       if (e.dead || e === primary) return;
       if (U.dist(pr.x, pr.y, e.pos.x, e.pos.y) <= radius + e.r) {
         RG.combat.dealDamage(game.player, e, (pr.mult || 1) * 0.5, game, {
-          splash: true, skill: pr.isSkill, skillPower: pr.skillPower || 1,
+          splash: true, skill: pr.isSkill, area: !!pr.isSkill, areaRadius: radius,
+          skillPower: pr.skillPower || 1,
           element: pr.element || 'physical'
         });
       }
@@ -472,15 +455,28 @@ RG.proj = (function () {
           if (hitDist <= e.r + pr.r) {
             RG.combat.dealDamage(game.player, e, pr.mult, game, {
               forceCrit: pr.forceCrit, skill: pr.isSkill, skillPower: pr.skillPower || 1,
+              area: !!pr.isSkill && (pr.kind === 'fire' || !!pr.splash),
+              areaRadius: pr.splash || 0,
               element: pr.element || 'physical',
               color: pr.element !== 'physical' && RG.ELEMENTS[pr.element] ? RG.ELEMENTS[pr.element].color : undefined
             });
-            /* 毒液箭：命中后挂持续中毒 */
-            if (pr.poison && !e.dead && RG.enemy.applyPoison) {
-              RG.enemy.applyPoison(e, game.player.stats.atk * pr.poison * (pr.skillPower || 1), pr.poisonDur || 5);
+            pr.assemblyHits = (pr.assemblyHits || 0) + 1;
+            if (pr.assemblyContext) pr.assemblyContext.hits = pr.assemblyHits;
+            if (e.dead && pr.assemblyContext) {
+              pr.assemblyContext.kills = (pr.assemblyContext.kills || 0) + 1;
+              if (pr.assemblyEffect && pr.assemblyEffect.killEffect) {
+                const p = game.player;
+                p.resource.cur = Math.min(p.resource.max, p.resource.cur + Math.max(1, Math.ceil(p.resource.max * 0.02)));
+                RG.fx.text(e.pos.x, e.pos.y - 30, '击杀增益', RG.PAL.legend, 14, true);
+              }
             }
-            if (pr.freeze && !e.dead && RG.enemy.applyFreeze) {
-              RG.enemy.applyFreeze(e, pr.freezeDur || 1.5, 0.15);
+            if (pr.assemblyEffect && RG.Assembly && RG.Assembly.applyEffect) {
+              const trigger = pr.assemblyTrigger;
+              pr.assemblyEffectHits = (pr.assemblyEffectHits || 0) + 1;
+              const limit = trigger && typeof trigger.limit === 'number' ? trigger.limit : Infinity;
+              if (pr.assemblyEffectHits <= limit) {
+                RG.Assembly.applyEffect(game, e, pr.assemblyEffect);
+              }
             }
             if (pr.kind === 'bolt' || pr.kind === 'fire' || pr.splash) {
               explode(game, pr, e);
@@ -499,6 +495,7 @@ RG.proj = (function () {
                 pr.life += pr.lifeLeg || 0;
               }
               pr.hit.push(e.id);
+              if (pr.kind === 'hunting') pr.mult *= pr.falloff;
               if ((pr.homing && pr.hit.length >= pr.maxHits) ||
                   (pr.maxPierce && pr.hit.length >= pr.maxPierce)) {
                 RG.fx.burst(pr.x, pr.y, pr.color, 8, 30);
@@ -520,6 +517,13 @@ RG.proj = (function () {
         }
       }
     }
+    list.forEach(function (pr) {
+      if (!pr.dead || pr.assemblyEndFired) return;
+      pr.assemblyEndFired = true;
+      if (pr.assemblyDef && RG.Assembly && RG.Assembly.triggerEndEffect) {
+        RG.Assembly.triggerEndEffect(game.player, pr.assemblyDef, game, pr.x, pr.y, pr.assemblyContext);
+      }
+    });
     game.projectiles = list.filter(function (pr) { return !pr.dead; });
   }
 
@@ -528,6 +532,6 @@ RG.proj = (function () {
     spawnHuntingArrow: spawnHuntingArrow, spawnHomingArrow: spawnHomingArrow,
     spawnEnemyShot: spawnEnemyShot, spawnEnemyProjectile: spawnEnemyProjectile,
     spawnFireball: spawnFireball, update: update,
-    spawnWaveBolt: spawnWaveBolt, spawnBoomerang: spawnBoomerang
+    spawnBoomerang: spawnBoomerang, setPath: setPath
   };
 })();

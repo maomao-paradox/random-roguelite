@@ -12,17 +12,21 @@ window.RG = window.RG || {};
   const game = {
     state: 'MENU',       // MENU | CLASS_SELECT | BATTLE | LEVEL_UP | REPLACE | SHOP | ROUTE | EVENT | META | DEATH | RESULT | PAUSE | PREVIEW
     wave: 1, enemies: [], projectiles: [], orbs: [], crates: [], hazards: [], corpses: [],
-    walls: [], skillZones: [], wallGenCenter: null,
+    walls: [], skillZones: [], elementZones: [], wallGenCenter: null,
     time: 0, elapsed: 0, kills: 0, eliteKills: 0, curseEvents: 0,
     paused: true, dryStreak: 0, hitstop: 0, shake: 0, hurt: 0, curseFlash: 0, levelFlash: 0,
     camera: { x: 0, y: 0 }, view: { w: 1280, h: 720 },
+    modeId: 'standard',
     player: null, preview: null, offers: null, pendingPicks: 0, pendingReplace: null,
     pendingOffers: 0, pendingLegend: 0, pendingCorrupt: false,
     skillPityPending: 0, currentOfferForceSkill: false,
+    pendingScrolls: 0, pendingPassiveScrolls: 0, pendingPandoras: 0, pendingPassivePandoras: 0, pendingAssembly: null,
     bossOrder: [], bossCycle: 1,   // 本局 Boss 洗牌顺序；一轮用完后自动换新顺序
     spawnQueue: [], waveClock: 0, waveTotal: 0, waveSpawned: 0, nextWaveTimer: -1,
     shopOffers: [], timeline: [], recordInfo: null,
     routeOptions: [], routeElite: false, currentEvent: null, lastEventId: null,
+    firstBossDefeated: false, affinityEventPending: false,
+    huntRouteCheckWave: -1, huntRouteAvailable: false, huntRouteChance: C.huntRouteChance,
     caravanRoot: null, caravanVisited: false, caravanBuyEvent: null,
     eventBattle: null,
     bloodRites: 0, bloodAltarBroken: false,
@@ -143,10 +147,14 @@ window.RG = window.RG || {};
     RG.ui.banner('第 ' + n + ' 波', sub.join(' · '));
     RG.ui.toast('第 ' + n + ' 波开始 · 敌人 ' + prep.count + ' 只');
     RG.audio.play(bossList.length ? 'boss' : 'wave');
+    if (RG.Assembly && RG.Assembly.triggerPassive) {
+      RG.Assembly.triggerPassive(game.player, game, 'combat_start');
+    }
 
     /* 补给箱：开局固定 4 个，之后每波按概率补充 */
     if (n === 1) RG.crate.ensureInitial(game, (C.crate && C.crate.initial) || 4);
     else RG.crate.maybeSpawn(game, n);
+    if (RG.Save && RG.Save.saveRun) RG.Save.saveRun(game);
   }
 
   function updateEventBattle(dt) {
@@ -179,18 +187,19 @@ window.RG = window.RG || {};
       game.waveSpawned++;
     }
 
-    /* 本波清空 → 路线选择（战斗 / 事件 / 商店 / 精英） */
+    /* 本波清空 → 每 eventEvery 波弹路线（战斗 / 事件 / 精英），其余波自动推进 */
     if (game.spawnQueue.length === 0 && game.state === 'BATTLE') {
       const alive = game.enemies.some(function (e) { return !e.dead; });
       if (!alive) {
         if (game.nextWaveTimer < 0) {
           game.nextWaveTimer = C.inviteGap;
-          RG.ui.banner('第 ' + game.wave + ' 波清除', '选择下一站');
+          RG.ui.banner('第 ' + game.wave + ' 波清除', routeDue() ? '选择下一站' : '继续深入');
         } else {
           game.nextWaveTimer -= dt;
           if (game.nextWaveTimer <= 0) {
             game.nextWaveTimer = -1;
-            openRoute();
+            if (routeDue()) openRoute();
+            else autoAdvanceWave();
           }
         }
       }
@@ -217,12 +226,35 @@ window.RG = window.RG || {};
   }
 
   /* =====================================================
-   * 波间路线：每波清空后二选一，保留“稳推 / 绕路”的风险回报判断
+   * 普通事件按 eventEvery 开放；精英狩猎使用独立周期
    * ===================================================== */
+
+  /* 每个狩猎检查点只抽一次，避免横幅和路线面板重复改变累积概率。 */
+  function eliteRouteWave() {
+    const next = game.wave + 1;
+    if (game.wave % C.huntRouteEvery !== 0) return false;
+    if (game.huntRouteCheckWave !== game.wave) {
+      game.huntRouteCheckWave = game.wave;
+      const chance = U.clamp(game.huntRouteChance, C.huntRouteChance, 1);
+      game.huntRouteAvailable = U.chance(chance) && !RG.enemy.isBossWave(next);
+      game.huntRouteChance = game.huntRouteAvailable
+        ? C.huntRouteChance
+        : Math.min(1, chance + C.huntRouteChanceStep);
+    }
+    return game.huntRouteAvailable && !RG.enemy.isBossWave(next);
+  }
+
+  /* 本波清空后是否弹出路线面板：普通事件波或命中的精英狩猎检查点。 */
+  function routeDue() {
+    return game.wave % C.eventEvery === 0 || eliteRouteWave();
+  }
+
   function makeRouteOptions() {
     const next = game.wave + 1;
     const battleGold = Math.round(5 + game.wave * 1.5);
     const en = !!(RG.i18n && RG.i18n.lang === 'en');
+    const eventAvailable = game.wave % C.eventEvery === 0;
+    const huntAvailable = eliteRouteWave();
     const options = [{
       id: 'battle', type: 'battle', tag: en ? 'Safe' : '稳', title: en ? 'Keep Going' : '继续深入',
       desc: en ? 'Wave ' + next + ' arrives normally with no extra enemies.'
@@ -230,30 +262,25 @@ window.RG = window.RG || {};
       deal: '+' + battleGold + (en ? ' Gold' : ' 金币'), gold: battleGold, accent: 'safe'
     }];
 
-    let detour;
-    if (game.wave % C.shopInterval === 0) {
-      detour = {
-        id: 'shop', type: 'shop', tag: en ? 'Supply' : '补给', title: en ? 'Detour to Supply Cache' : '绕行补给站',
-        desc: en ? 'Trade Gold for power. The shop leads straight into Wave ' + next + '.'
-          : '用金币换战力。离开商店后直接进入第 ' + next + ' 波。',
-        deal: en ? '3 random items' : '3 件随机商品', accent: 'shop'
-      };
-    } else if (next >= C.eliteFromWave && game.wave % 4 === 0 && !RG.enemy.isBossWave(next)) {
-      detour = {
-        id: 'elite', type: 'elite', tag: en ? 'Risk' : '风险', title: en ? 'Elite Hunt' : '精英狩猎',
-        desc: en ? 'Wave ' + next + ' has 2 different Bosses + 3 non-Boss elites, with enemy count and stats ×1.5; marked elites drop 1 collectible.'
-          : '第 ' + next + ' 波固定 2 个不同 Boss + 3 个非 Boss 精英，怪物数量与属性 ×1.5；标记精英必掉 1 件藏品。',
-        deal: en ? 'Dual Boss · Count / Stats ×1.5' : '双 Boss · 数量 / 属性 ×1.5', accent: 'danger'
-      };
-    } else {
-      detour = {
+    /* 未命中任一路线机会时只保留稳推卡，避免内容与节奏脱节。 */
+    if (!eventAvailable && !huntAvailable) return options;
+
+    if (eventAvailable) {
+      options.push({
         id: 'event', type: 'event', tag: en ? 'Unknown' : '未知', title: en ? 'Detour into the Unknown' : '绕行未知之地',
         desc: en ? 'Triggers a random event; it may grant treasure, or cost Health and Gold.'
           : '触发一次随机事件，可能得到宝物，也可能付出生命与金币。',
         deal: en ? 'Choose 1 of 3 event options' : '事件三选一', accent: 'mystery'
-      };
+      });
     }
-    options.push(detour);
+    if (huntAvailable) {
+      options.push({
+        id: 'elite', type: 'elite', tag: en ? 'Risk' : '风险', title: en ? 'Elite Hunt' : '精英狩猎',
+        desc: en ? 'Wave ' + next + ' has 2 different Bosses + 3 non-Boss elites, with enemy count and stats ×1.5; marked elites drop 1 collectible.'
+          : '第 ' + next + ' 波固定 2 个不同 Boss + 3 个非 Boss 精英，怪物数量与属性 ×1.5；标记精英必掉 1 件藏品。',
+        deal: en ? 'Dual Boss · Count / Stats ×1.5' : '双 Boss · 数量 / 属性 ×1.5', accent: 'danger'
+      });
+    }
     return options;
   }
 
@@ -298,6 +325,16 @@ window.RG = window.RG || {};
     startLoop();
   }
 
+  /* 非路线波：不弹面板，自动发放稳推金币并推进，避免每波打断心流。
+     enterNextWave 内的 startLoop 有 rafId 防重，循环已在跑时不会重复注册。 */
+  function autoAdvanceWave() {
+    if (!game.player || game.player.dead) return;
+    const gold = Math.round(5 + game.wave * 1.5);
+    game.player.gold += gold;
+    RG.ui.toast('继续深入 · +' + gold + ' 金币');
+    enterNextWave();
+  }
+
   /* =====================================================
    * 随机事件：三选一，代价先结算，收益后结算
    * ===================================================== */
@@ -312,28 +349,143 @@ window.RG = window.RG || {};
     return Math.min(e.bloodMax, e.bloodBase + e.bloodStep * rites);
   }
 
+  function elementName(id) {
+    const english = {
+      fire: 'Fire', frost: 'Frost', lightning: 'Lightning',
+      poison: 'Poison', wind: 'Wind', curse: 'Curse'
+    };
+    if (RG.i18n && RG.i18n.lang === 'en') return english[id] || id;
+    return RG.ELEMENTS[id].name;
+  }
+
   function pickEvent() {
+    const forceAffinityEvent = !!game.affinityEventPending;
     const pool = RG.EVENTS.filter(function (ev) {
       if (ev.id === 'blood_altar' && game.bloodAltarBroken) return false;
       return ev.id !== game.lastEventId;
     });
-    const ev = U.pick(pool.length ? pool : RG.EVENTS.filter(function (ev) {
-      return !(ev.id === 'blood_altar' && game.bloodAltarBroken);
-    }));
+    let source;
+    if (forceAffinityEvent) {
+      source = RG.EVENTS.filter(function (ev) { return ev.id === 'element_attunement'; })[0];
+      if (!source) throw new Error('Missing element affinity event');
+    } else {
+      source = U.pick(pool.length ? pool : RG.EVENTS.filter(function (ev) {
+        return !(ev.id === 'blood_altar' && game.bloodAltarBroken);
+      }));
+    }
+    const ev = Object.assign({}, source, {
+      options: (source.options || []).map(function (option) {
+        return Object.assign({}, option);
+      })
+    });
+    if (ev.id === 'element_attunement') {
+      const options = U.shuffle(ev.options.slice()).slice(0, 3);
+      options.forEach(function (option) {
+        const element = RG.ELEMENTS[option.element];
+        const en = !!(RG.i18n && RG.i18n.lang === 'en');
+        option.label = en ? elementName(option.element) + ' Affinity' : element.name + '派系';
+        option.desc = en
+          ? 'Adds ' + elementName(option.element).toLowerCase() + ' effects to your attacks and skills.'
+          : '使普通攻击与技能命中附带' + element.name + '派系效果。';
+      });
+      if (ev.skippable) {
+        options.push({
+          label: RG.i18n && RG.i18n.lang === 'en' ? 'Skip' : '跳过',
+          desc: RG.i18n && RG.i18n.lang === 'en' ? 'Keep your current affinity unchanged.' : '保留当前派系，不作选择。',
+          costText: RG.i18n && RG.i18n.lang === 'en' ? 'No change' : '无变化',
+          effect: { skipEvent: true }
+        });
+      }
+      ev.options = options;
+    }
+    if (canDestroyEvent(game.player, ev)) {
+      const en = !!(RG.i18n && RG.i18n.lang === 'en');
+      const target = ev.destructiveTarget;
+      const englishTargets = {
+        blood_altar: 'Blood Altar', name_stone: 'Nameless Stone', bone_altar: 'Bone Altar',
+        gallow_grove: 'Gallows and Nooses', nameless_grave: 'Grave Mound and Slab',
+        blood_moon_priest: 'Blood Moon Priest', plague_house: 'Plague House',
+        spectral_ferry: 'Ferryman', still_chapel: 'Chapel Candelabra', moon_well: 'Moon Well',
+        dawn_shrine: 'Dawn Shrine', quiet_spring: 'Whispering Spring', white_deer_grove: 'White Deer',
+        hermit_hut: "Hermit's Book", forest_witch: 'Forest Witch', broken_statue: 'Broken Statue'
+      };
+      ev.options.push({
+        label: (target.action === 'kill'
+          ? (en ? 'Kill ' : '杀死')
+          : (en ? 'Destroy ' : '破坏')) + (en ? englishTargets[ev.id] : target.label),
+        desc: en
+          ? 'Destroy this event target and gain a random Curse. This replaces all other rewards.'
+          : '杀死或破坏该目标，随机获得一个诅咒；本事件的其他选项与奖励将失效。',
+        risk: en ? 'The event ends immediately; other rewards are lost.' : '事件立即结束，其他奖励不再结算。',
+        costText: en ? 'Gain 1 random Curse' : '获得 1 个随机诅咒',
+        effect: { destroyEventTarget: true, grantRandomCurse: true }
+      });
+    }
+    if (ev.id === 'lost_caravan') {
+      const en = !!(RG.i18n && RG.i18n.lang === 'en');
+      const buy = ev.options.filter(function (option) {
+        return option.effect && option.effect.caravanBuy;
+      })[0];
+      const sell = ev.options.filter(function (option) {
+        return option.effect && option.effect.caravanSell;
+      })[0];
+      const minimumBuy = caravanPrice({ rarity: 'common' });
+      if (buy) {
+        buy.requiresGold = minimumBuy;
+        buy.costText = '-' + minimumBuy + (en ? ' Gold' : ' 金起');
+        buy.desc = en
+          ? 'Buy Collectibles from the manifest, starting at ' + minimumBuy + ' Gold; rarer items cost more. No Curse is attached.'
+          : '从商队货单里买藏品，最低 ' + minimumBuy + ' 金起，越稀有越贵；不附带诅咒';
+      }
+      if (sell) {
+        const minimumSale = caravanSalePrice({ rarity: 'common' });
+        sell.costText = '+' + minimumSale + (en ? ' Gold onward' : ' 金起');
+        sell.desc = en
+          ? 'Sell owned Collectibles to the caravan for ' + caravanSellPercent() + '% of their original price; rarer items fetch more, and you can sell repeatedly.'
+          : '把已拥有的藏品按原购买价的 ' + caravanSellPercent() + '% 卖给商队，稀有度越高回收越多；可连续出售';
+      }
+    }
+    if (!ev.options.some(function (option) {
+      return option.effect && option.effect.passiveScroll;
+    }) && U.chance(0.12)) {
+      const en = !!(RG.i18n && RG.i18n.lang === 'en');
+      ev.options.push({
+        label: en ? 'Passive Scroll' : '被动卷轴',
+        desc: en
+          ? 'Receive a passive scroll for the single passive skill slot.'
+          : '获得一份被动卷轴，用于唯一的被动技能槽。',
+        costText: en ? 'Low-probability reward' : '低概率事件奖励',
+        effect: { passiveScroll: true }
+      });
+    }
     game.lastEventId = ev.id;
+    if (forceAffinityEvent) game.affinityEventPending = false;
     return ev;
+  }
+
+  function canDestroyEvent(player, event) {
+    return !!(player && event && game.modeId === 'beyond_life_death' &&
+      player.flags && player.flags.curseBless &&
+      (event.alignment === 'neutral' || event.alignment === 'friendly') &&
+      event.destructiveTarget && RG.reward);
   }
 
   function eventOptionUsable(opt) {
     const p = game.player;
     if (!p || !opt) return false;
+    if (opt.effect && opt.effect.destroyEventTarget) {
+      return canDestroyEvent(p, game.currentEvent) && RG.reward.curseStock().length > 0;
+    }
     if (opt.sold) return false;
     if (opt.requiresSkill && !hasActiveSkill(p)) return false;
     const cost = opt.cost || {};
-    const needGold = (cost.gold || 0) + (opt.requiresGold || 0);
+    const requiresGold = opt.effect && opt.effect.caravanBuy
+      ? caravanPrice({ rarity: 'common' }) : (opt.requiresGold || 0);
+    const needGold = (cost.gold || 0) + requiresGold;
     if (needGold && p.gold < needGold) return false;
     if (cost.hpPct && p.stats.hp <= 1) return false;
     if (opt.requiresCollectible && (!p.collectibles || !p.collectibles.length)) return false;
+    if (opt.requiresCurse && (!p.curses || !p.curses.length)) return false;
     if (opt.effect && opt.effect.caravanBuy) {
       const stock = RG.reward.collectibleStock(p, { wave: game.wave, source: 'caravan' });
       if (!stock.length) return false;
@@ -342,14 +494,30 @@ window.RG = window.RG || {};
   }
 
   /* ---------- 商队交易：二级货单 / 回收 ---------- */
-  function caravanPrice(item) {
+  function caravanBasePrice(item) {
     if (item && item.price) return item.price;
     const table = C.events.caravanPrice;
     return (item && table[item.rarity]) || table.common;
   }
 
+  function caravanPrice(item) {
+    const p = game.player;
+    const discount = p && p.flags ? p.flags.caravanBuyMult : 1;
+    return Math.max(1, Math.round(caravanBasePrice(item) * (discount || 1)));
+  }
+
   function caravanSalePrice(item) {
-    return Math.max(1, Math.round(caravanPrice(item) * C.events.caravanSellRate));
+    const p = game.player;
+    const bonus = p && p.flags ? p.flags.caravanSellMult : 1;
+    const price = caravanBasePrice(item) * C.events.caravanSellRate * (bonus || 1);
+    return Math.max(1, Math.round(price + Number.EPSILON * Math.abs(price)));
+  }
+
+  function caravanSellPercent() {
+    const p = game.player;
+    const bonus = p && p.flags ? p.flags.caravanSellMult : 1;
+    const percent = C.events.caravanSellRate * (bonus || 1) * 100;
+    return Math.round(percent + Number.EPSILON * Math.abs(percent));
   }
 
   function collectibleEffectText(item, player) {
@@ -390,9 +558,9 @@ window.RG = window.RG || {};
     return {
       id: 'caravan_buy', title: en ? 'Caravan Manifest' : '商队货单', icon: en ? '$' : '商',
       text: en ? 'The manifest lists ' + offers.length + ' unowned collectibles, starting at ' +
-        C.events.caravanPrice.common + ' Gold; rarer items cost more. Everything listed can be bought.'
+        caravanPrice({ rarity: 'common' }) + ' Gold; rarer items cost more. Everything listed can be bought.'
         : '货单上陈列 ' + offers.length + ' 件未拥有藏品，最低 ' +
-        C.events.caravanPrice.common + ' 金起，越稀有越贵；货单上的藏品都能买下。',
+        caravanPrice({ rarity: 'common' }) + ' 金起，越稀有越贵；货单上的藏品都能买下。',
       options: options
     };
   }
@@ -414,9 +582,9 @@ window.RG = window.RG || {};
     return {
       id: 'caravan_sell', title: en ? 'Caravan Buyback' : '商队回收', icon: en ? '$' : '商',
       text: en ? 'You own ' + items.length + ' collectibles. The caravan buys back at ' +
-        Math.round(C.events.caravanSellRate * 100) + '% of the original price; rarer items are worth more. You can sell repeatedly.'
+        caravanSellPercent() + '% of the original price; rarer items are worth more. You can sell repeatedly.'
         : '已拥有 ' + items.length + ' 件藏品。商队按原购买价的 ' +
-        Math.round(C.events.caravanSellRate * 100) + '% 回收，稀有度越高越值钱；可以连续出售。',
+        caravanSellPercent() + '% 回收，稀有度越高越值钱；可以连续出售。',
       options: options
     };
   }
@@ -429,14 +597,14 @@ window.RG = window.RG || {};
     const processed = ev.options.length - left;
     if (ev.id === 'caravan_buy') {
       ev.text = left
-        ? (en ? left + ' items remain for sale, starting at ' + C.events.caravanPrice.common + ' Gold; rarer items cost more.'
-          : '货单上还有 ' + left + ' 件可买；最低 ' + C.events.caravanPrice.common + ' 金起，越稀有越贵。')
+        ? (en ? left + ' items remain for sale, starting at ' + caravanPrice({ rarity: 'common' }) + ' Gold; rarer items cost more.'
+          : '货单上还有 ' + left + ' 件可买；最低 ' + caravanPrice({ rarity: 'common' }) + ' 金起，越稀有越贵。')
         : (en ? 'Everything on the manifest has been bought. Click "Leave Caravan" to continue.'
           : '货单上的藏品都已买下，点「离开商队」继续。');
     } else if (ev.id === 'caravan_sell') {
       ev.text = left
-        ? (en ? 'Sold ' + processed + ' items; ' + left + ' more can be bought back at 70% of the original price.'
-          : '已售出 ' + processed + ' 件，仍有 ' + left + ' 件可按原价 70% 回收。')
+        ? (en ? 'Sold ' + processed + ' items; ' + left + ' more can be bought back at ' + caravanSellPercent() + '% of the original price.'
+          : '已售出 ' + processed + ' 件，仍有 ' + left + ' 件可按原价 ' + caravanSellPercent() + '% 回收。')
         : (en ? 'Nothing left to sell. Click "Leave Caravan" to continue.'
           : '能卖的藏品都处理完了，点「离开商队」继续。');
     }
@@ -514,6 +682,17 @@ window.RG = window.RG || {};
         parts.push('藏品「' + loot.name + '」');
       }
     }
+    const eyeAvailable = RG.reward.collectibleStock(game.player, {
+      wave: game.wave, source: 'caravan_battle'
+    }).some(function (item) { return item.id === 'greed_eye'; });
+    if (eyeAvailable && Math.random() < (C.events.caravanEyeChance || 0)) {
+      const eye = RG.COLLECTIBLES.filter(function (item) { return item.id === 'greed_eye'; })[0];
+      const result = RG.reward.apply(game, RG.reward.cardFrom('collectible', eye, { player: game.player }));
+      if (result.ok) {
+        got++;
+        parts.push('藏品「' + eye.name + '」');
+      }
+    }
     if (got === 0) parts.push('藏品已全部收集');
     if (effect.curse) {
       const curse = RG.reward.applyCurse(game, effect.curse, 'event');
@@ -548,18 +727,19 @@ window.RG = window.RG || {};
     game.paused = false;
     game.waveClock = 0;
 
-    /* 四名守卫围住营地：1 重装 / 2 弓箭 / 1 法师，全部为带技能的精英 */
+    /* 四名守卫围住营地：重装守正面，两名弓手一狙击一压制，术士居后 */
     const layout = [
-      { type: 'heavy', dx: -190, dy: 30 },
-      { type: 'archer', dx: 150, dy: -70 },
-      { type: 'archer', dx: 170, dy: 105 },
-      { type: 'mage', dx: -110, dy: -85 }
+      { type: 'heavy', dx: -150, dy: 20 },
+      { type: 'archer', guardVariant: 'sniper', formationSide: -1, dx: 40, dy: -125 },
+      { type: 'archer', guardVariant: 'suppressor', formationSide: 1, dx: 80, dy: 125 },
+      { type: 'mage', dx: -255, dy: -20 }
     ];
     const guards = [];
     layout.forEach(function (spot) {
-      const e = RG.enemy.spawn(game, { type: spot.type, guard: true });
+      const e = RG.enemy.spawn(game, { type: spot.type, guard: true, guardVariant: spot.guardVariant, formationSide: spot.formationSide });
       e.pos.x = p.pos.x + spot.dx;
       e.pos.y = p.pos.y + spot.dy;
+      if (spot.type === 'heavy') e.guardAnchor = { x: e.pos.x, y: e.pos.y };
       e.spawnT = 0.55;
       guards.push(e);
     });
@@ -571,7 +751,7 @@ window.RG = window.RG || {};
 
     RG.ui.showScreen(null);
     RG.ui.syncHUD(game);
-    RG.ui.banner('商队守卫战', '1 重装 · 2 弓箭 · 1 法师 · 全员精英');
+    RG.ui.banner('商队守卫战', '1 重装 · 2 弓箭 · 1 术士 · 全员精英');
     RG.ui.toast('杀光商队：4 名精英守卫已围上来，胜利后才能拿走货物');
     RG.audio.play('boss');
     render();
@@ -609,7 +789,13 @@ window.RG = window.RG || {};
       RG.audio.play('deny');
       return;
     }
-    const price = caravanPrice(item);
+    /* 按货单生成时的标价扣款：同一张货单里刚买到「商队的印章」不应让
+       剩余商品临时改价，否则卡面价格与实际扣款会不一致。 */
+    const ev = game.caravanBuyEvent;
+    const listed = ev && ev.options.filter(function (o) {
+      return o.effect && o.effect.buyCollectible === itemId;
+    })[0];
+    const price = listed ? listed.cost.gold : caravanPrice(item);
     if (p.gold < price) {
       RG.ui.toast('金币不足（需 ' + price + '）');
       RG.audio.play('deny');
@@ -685,6 +871,66 @@ window.RG = window.RG || {};
     if (effect.caravanSell) { openCaravanSell(); return; }
     if (effect.buyCollectible) { buyCaravanItem(effect.buyCollectible); return; }
     if (effect.sellCollectible) { sellCaravanItem(effect.sellCollectible); return; }
+    if (effect.skipEvent) {
+      finishEvent(RG.i18n && RG.i18n.lang === 'en' ? 'Skipped the affinity choice' : '跳过派系选择', eventTitle);
+      return;
+    }
+    if (effect.setElementAffinity) {
+      const affinity = effect.setElementAffinity;
+      if (RG.ELEMENT_AFFINITY_ORDER.indexOf(affinity) < 0) {
+        RG.ui.toast(RG.i18n && RG.i18n.lang === 'en' ? 'Invalid affinity' : '无效的元素派系');
+        RG.audio.play('deny');
+        return;
+      }
+      const previous = p.elementAffinity && p.elementAffinity.id;
+      p.elementAffinity = { id: affinity, source: 'event', acquiredWave: game.wave };
+      p.elementWind = { timer: 0 };
+      const name = elementName(affinity);
+      const summary = previous && previous !== affinity
+        ? (RG.i18n && RG.i18n.lang === 'en'
+          ? 'Replaced ' + elementName(previous) + ' with ' + name + ' affinity'
+          : '派系由「' + elementName(previous) + '」替换为「' + name + '」')
+        : (RG.i18n && RG.i18n.lang === 'en' ? 'Gained ' + name + ' affinity' : '获得「' + name + '」派系');
+      finishEvent(summary, eventTitle);
+      return;
+    }
+    if (effect.passiveScroll) {
+      game.pendingPassiveScrolls = (game.pendingPassiveScrolls || 0) + 1;
+      finishEvent(RG.i18n && RG.i18n.lang === 'en'
+        ? 'Gained 1 Passive Scroll'
+        : '获得 1 个被动卷轴', eventTitle);
+      return;
+    }
+    if (effect.destroyEventTarget) {
+      if (!canDestroyEvent(p, game.currentEvent)) {
+        RG.ui.toast(RG.i18n && RG.i18n.lang === 'en' ? 'This target cannot be destroyed' : '当前目标不可破坏');
+        RG.audio.play('deny');
+        return;
+      }
+      const curse = RG.reward.applyCurse(game, null, 'event');
+      if (!curse) {
+        RG.ui.toast(RG.i18n && RG.i18n.lang === 'en' ? 'No available Curse can be granted' : '没有可获得的诅咒');
+        RG.audio.play('deny');
+        return;
+      }
+      const target = game.currentEvent.destructiveTarget;
+      const action = target.action === 'kill'
+        ? (RG.i18n && RG.i18n.lang === 'en' ? 'Killed ' : '杀死')
+        : (RG.i18n && RG.i18n.lang === 'en' ? 'Destroyed ' : '破坏');
+      const englishTargets = {
+        blood_altar: 'Blood Altar', name_stone: 'Nameless Stone', bone_altar: 'Bone Altar',
+        gallow_grove: 'Gallows and Nooses', nameless_grave: 'Grave Mound and Slab',
+        blood_moon_priest: 'Blood Moon Priest', plague_house: 'Plague House',
+        spectral_ferry: 'Ferryman', still_chapel: 'Chapel Candelabra', moon_well: 'Moon Well',
+        dawn_shrine: 'Dawn Shrine', quiet_spring: 'Whispering Spring', white_deer_grove: 'White Deer',
+        hermit_hut: "Hermit's Book", forest_witch: 'Forest Witch', broken_statue: 'Broken Statue'
+      };
+      const summary = action + (RG.i18n && RG.i18n.lang === 'en' ? englishTargets[game.currentEvent.id] : target.label) + (RG.i18n && RG.i18n.lang === 'en'
+        ? ' · gained Curse "' + curse.name + '"'
+        : ' · 获得诅咒「' + curse.name + '」');
+      finishEvent(summary, eventTitle);
+      return;
+    }
 
     if (cost.gold) {
       p.gold -= cost.gold;
@@ -746,6 +992,47 @@ window.RG = window.RG || {};
       if (curse) parts.push('石碑低语：诅咒「' + curse.name + '」');
     }
 
+    /* 随机属性增减：药水类事件共用，概率与幅度由事件配置决定；颜色只是叙事包装。 */
+    if (effect.randomStat) {
+      const cfg = effect.randomStat;
+      const keys = ['atk', 'maxHp', 'moveSpeed', 'atkSpeed'];
+      const names = { atk: '攻击力', maxHp: '生命上限', moveSpeed: '移动速度', atkSpeed: '攻击速度' };
+      const key = U.pick(keys);
+      const up = U.chance(cfg.upChance === undefined ? 0.6 : cfg.upChance);
+      const delta = up ? (cfg.up || 0.1) : -(cfg.down || 0.1);
+      p.shopMult = p.shopMult || { atk: 1, maxHp: 1, moveSpeed: 1, atkSpeed: 1 };
+      p.shopMult[key] = Math.max(0.1, (p.shopMult[key] || 1) * (1 + delta));
+      RG.player.recalc(p);
+      parts.push(names[key] + ' ' + (up ? '+' : '-') + Math.round(Math.abs(delta) * 100) + '%');
+    }
+
+    /* 破碎雕像：正面收益与陷阱诅咒互斥，概率由事件配置决定。 */
+    if (effect.statueRepair) {
+      const goodChance = effect.statueRepair.goodChance === undefined ? 0.7 : effect.statueRepair.goodChance;
+      if (U.chance(goodChance)) {
+        const loot = RG.reward.grantCollectible(game, 'event', { excludeCursed: true });
+        if (loot) parts.push('藏品「' + loot.name + '」');
+        else { p.gold += 60; parts.push('+60 金'); }
+      } else {
+        const curse = RG.reward.applyCurse(game, null, 'event');
+        if (curse) parts.push('雕像陷阱：诅咒「' + curse.name + '」');
+      }
+    }
+
+    /* 中立事件专用：走玩家净化统一入口，复用商店「移除诅咒」的结算与文案 */
+    if (effect.cleanse) {
+      const times = Math.min(3, Math.max(1, Number(effect.cleanse) || 1));
+      for (let i = 0; i < times; i++) {
+        const removed = RG.player.cleanseCurse(p);
+        if (!removed) break;
+        if (removed.healPct > 0) {
+          parts.push('净化「' + removed.curse.name + '」 · 恢复 ' + Math.round(removed.healPct * 100) + '% 生命上限');
+        } else {
+          parts.push('净化「' + removed.curse.name + '」 · 诅咒层数 -1');
+        }
+      }
+    }
+
     const summary = parts.length ? parts.join(' · ') : '什么也没有发生';
     finishEvent(summary, eventTitle);
   }
@@ -799,6 +1086,10 @@ window.RG = window.RG || {};
       p.exp -= U.expNeed(p.level);
       p.level += 1;
       if (p.level % 3 === 0) game.skillPityPending = (game.skillPityPending || 0) + 1;
+      if (p.level % 5 === 0) game.pendingScrolls = (game.pendingScrolls || 0) + 1;
+      if (p.level % 15 === 0) {
+        game.pendingPassiveScrolls = (game.pendingPassiveScrolls || 0) + 1;
+      }
       p.levelHp += C.levelHpGain;
       RG.player.recalc(p);
       RG.player.heal(p, p.stats.maxHp * C.levelHealPct);
@@ -836,9 +1127,226 @@ window.RG = window.RG || {};
       openLevelUp();
       return;
     }
+    if (game.pendingScrolls > 0) {
+      openAssembly(false);
+      return;
+    }
+    if (game.pendingPassiveScrolls > 0) {
+      openAssembly(false, 'passive');
+      return;
+    }
+    if (game.pendingPandoras > 0) {
+      game.pendingPandoras -= 1;
+      openAssembly(true);
+      return;
+    }
+    if (game.pendingPassivePandoras > 0) {
+      game.pendingPassivePandoras -= 1;
+      openAssembly(true, 'passive');
+      return;
+    }
     game.state = 'BATTLE';
     RG.ui.showScreen(null);
     startLoop();
+  }
+
+  function openAssembly(pandora, targetType) {
+    if (!game.player) return;
+    if (targetType === 'passive') {
+      game.pendingPassiveScrolls = Math.max(0, (game.pendingPassiveScrolls || 0) - (pandora ? 0 : 1));
+    } else {
+      game.pendingScrolls = Math.max(0, (game.pendingScrolls || 0) - (pandora ? 0 : 1));
+    }
+    const basePool = RG.SKILLS.filter(function (def) {
+      return def.cls === game.player.classId && def.type === 'active';
+    });
+    const baseDef = U.pick(basePool.length ? basePool : RG.SKILLS);
+    const ctx = { pandora: !!pandora, targetType: targetType === 'passive' ? 'passive' : 'active',
+      baseDef: baseDef, targetSlot: -1, target: null, selections: {}, candidates: null,
+      poolOrder: U.shuffle(RG.Assembly.POOLS.map(function (pool) { return pool.id; })),
+      choiceIndex: 0, stage: 'choice', name: '' };
+    if (ctx.targetType === 'passive') {
+      if (pandora) {
+        ctx.generated = RG.Assembly.buildPassivePandora
+          ? RG.Assembly.buildPassivePandora(pandora)
+          : RG.Assembly.buildPassiveInstance({}, true);
+        ctx.selections = ctx.generated.affixes;
+        ctx.stage = 'name';
+      } else {
+        ctx.candidates = {};
+        RG.Assembly.PASSIVE_POOLS.forEach(function (pool) {
+          ctx.candidates[pool.id] = RG.Assembly.makePassiveCandidates(null, pool.id);
+        });
+        ctx.selections = {};
+        ctx.poolOrder = U.shuffle(RG.Assembly.PASSIVE_POOLS.map(function (pool) { return pool.id; }));
+      }
+    } else if (pandora) {
+      const generated = RG.Assembly.generatePandora(baseDef);
+      ctx.generated = generated;
+      ctx.selections = generated.affixes;
+      ctx.stage = 'name';
+    } else {
+      ctx.candidates = {};
+      RG.Assembly.POOLS.forEach(function (pool) {
+        ctx.candidates[pool.id] = RG.Assembly.makeCandidates(null, pool.id);
+      });
+      ctx.selections = {};
+      ctx.candidates && Object.keys(ctx.candidates).forEach(function (pool) {
+        ctx.selections[pool] = ctx.candidates[pool][0];
+      });
+    }
+    game.pendingAssembly = ctx;
+    if (RG.headless) {
+      if (!ctx.pandora) {
+        ctx.candidates = {};
+        const pools = ctx.targetType === 'passive' ? RG.Assembly.PASSIVE_POOLS : RG.Assembly.POOLS;
+        pools.forEach(function (pool) {
+          ctx.candidates[pool.id] = ctx.targetType === 'passive'
+            ? RG.Assembly.makePassiveCandidates(ctx.target && ctx.target.def, pool.id)
+            : RG.Assembly.makeCandidates(ctx.target && ctx.target.def, pool.id);
+        });
+        ctx.poolOrder.forEach(function (poolId) {
+          ctx.selections[poolId] = ctx.candidates[poolId][0];
+        });
+        ctx.choiceIndex = ctx.poolOrder.length;
+        ctx.stage = ctx.target ? 'choice_done' : 'name';
+        if (!ctx.target) ctx.name = ctx.targetType === 'passive' ? '拼装被动' : '拼装技能';
+      }
+      if (ctx.pandora) ctx.name = ctx.targetType === 'passive' ? '潘多拉被动' : '潘多拉技能';
+      confirmAssembly();
+      return;
+    }
+    game.state = 'ASSEMBLY';
+    stopLoop();
+    RG.ui.renderAssembly(game);
+    RG.ui.showScreen('assembly');
+    render();
+  }
+
+  function finishAssembly() {
+    game.pendingAssembly = null;
+    if (game.pendingPicks > 0) { openLevelUp(); return; }
+    if (game.pendingScrolls > 0) { openAssembly(false); return; }
+    if (game.pendingPassiveScrolls > 0) { openAssembly(false, 'passive'); return; }
+    if (game.pendingPassivePandoras > 0) { openAssembly(true, 'passive'); return; }
+    game.state = 'BATTLE';
+    RG.ui.showScreen(null);
+    startLoop();
+  }
+
+  function confirmAssembly() {
+    const ctx = game.pendingAssembly;
+    if (!ctx) return;
+    if (ctx.stage === 'choice') {
+      RG.ui.toast('请先完成当前词条选择');
+      return;
+    }
+    let instance;
+    if (ctx.pandora && ctx.generated) instance = ctx.generated;
+    else if (ctx.targetType === 'passive') instance = RG.Assembly.buildPassiveInstance(ctx.selections, !!ctx.pandora);
+    else instance = RG.Assembly.buildInstance(ctx.target ? ctx.target.def : ctx.baseDef, ctx.selections, false);
+    const inputName = ctx.name && ctx.name.trim();
+    if (ctx.targetType === 'active' && !ctx.target && !ctx.pandora && !inputName) {
+      RG.ui.toast('请输入技能名称');
+      return;
+    }
+    if (ctx.pandora && ctx.targetType === 'passive' && !inputName) {
+      RG.ui.toast('请输入被动技能名称');
+      return;
+    }
+    if (ctx.pandora && ctx.targetType === 'active' && !inputName) {
+      RG.ui.toast('请输入技能名称');
+      return;
+    }
+    if (ctx.target) {
+      instance.def.name = ctx.target.def.name;
+      instance.def.reforged = true;
+    } else if (inputName) {
+      instance.def.name = inputName.slice(0, 16);
+    }
+    if (ctx.targetType === 'passive') {
+      if (ctx.targetSlot >= 0 && ctx.target) {
+        game.player.passives[ctx.targetSlot] = instance.def;
+        game.player.passiveLv = game.player.passiveLv || {};
+        game.player.passiveLv[instance.def.id] = 1;
+      } else if (game.player.passives.length >= 1) {
+        RG.ui.toast('被动技能槽已满，请选择重铸');
+        return;
+      } else {
+        game.player.passives.push(instance.def);
+        game.player.passiveLv = game.player.passiveLv || {};
+        game.player.passiveLv[instance.def.id] = 1;
+      }
+      if (RG.player && RG.player.recalc) RG.player.recalc(game.player);
+      RG.ui.toast(ctx.pandora ? '潘多拉被动已生成' : '被动卷轴拼装完成');
+      RG.audio.play('confirm');
+      finishAssembly();
+      return;
+    }
+    if (!ctx.target && game.player.skills.length >= 3) {
+      RG.ui.toast('技能槽已满，请选择一个技能重铸');
+      return;
+    }
+    if (ctx.targetSlot >= 0) RG.skill.replaceSkill(game.player, ctx.targetSlot, instance.def);
+    else RG.skill.addSkill(game.player, instance.def, game);
+    RG.ui.toast(ctx.pandora ? '潘多拉成品已生成' : '卷轴拼装完成');
+    RG.audio.play('confirm');
+    finishAssembly();
+  }
+
+  function chooseAssemblyCandidate(poolId, candidateId) {
+    const ctx = game.pendingAssembly;
+    if (!ctx || ctx.stage !== 'choice') return;
+    const expected = ctx.poolOrder[ctx.choiceIndex];
+    if (poolId !== expected) return;
+    const candidate = ctx.candidates && ctx.candidates[poolId]
+      ? ctx.candidates[poolId].filter(function (c) { return c.id === candidateId; })[0]
+      : null;
+    if (!candidate) return;
+    ctx.selections[poolId] = candidate;
+    ctx.choiceIndex += 1;
+    if (poolId === 'effect') {
+      const effect = candidate;
+      if (effect.category === 'start') {
+        ctx.candidates.start_event = [
+          { pool: 'start_event', id: 'none', name: '无', rarity: 'common', value: 0, cost: 0 },
+          { pool: 'start_event', id: 'quick_boost', name: '射出增益', rarity: 'rare', value: 0.25, cost: 25 },
+          { pool: 'start_event', id: 'shield', name: '施放护盾', rarity: 'rare', value: 0.2, cost: 25 }
+        ];
+        const nextIndex = ctx.choiceIndex;
+        ctx.poolOrder.splice(nextIndex, 0, 'start_event');
+      }
+      if (effect.category === 'end') {
+        ctx.candidates.end_event = [
+          { pool: 'end_event', id: 'none', name: '无', rarity: 'common', value: 0, cost: 0 },
+          { pool: 'end_event', id: 'end_burst', name: '结束爆炸', rarity: 'epic', value: 1, cost: 50 }
+        ];
+        const nextIndex = ctx.choiceIndex;
+        ctx.poolOrder.splice(nextIndex, 0, 'end_event');
+      }
+    }
+    if (ctx.choiceIndex >= ctx.poolOrder.length) {
+      ctx.stage = ctx.target ? 'choice_done' : 'name';
+    }
+    RG.ui.renderAssembly(game);
+  }
+
+  function cancelAssembly() {
+    if (!game.pendingAssembly) return;
+    if (game.pendingAssembly.pandora) {
+      finishAssembly();
+    } else {
+      game.pendingAssembly = null;
+      game.state = 'BATTLE';
+      RG.ui.showScreen(null);
+      startLoop();
+    }
+  }
+
+  function discardAssembly() {
+    if (!game.pendingAssembly) return;
+    RG.ui.toast('卷轴已丢弃');
+    finishAssembly();
   }
 
   function chooseCard(uid) {
@@ -925,8 +1433,8 @@ window.RG = window.RG || {};
       p.stats.hp = Math.round(p.stats.maxHp * 0.3);
       p.iframe = 1.5;
       RG.fx.ring(p.pos.x, p.pos.y, 90, RG.PAL.legend);
-      RG.fx.text(p.pos.x, p.pos.y - 50, '凤凰羽：复活', RG.PAL.legend, 18, true);
-      RG.ui.toast('凤凰羽触发：以 30% 生命复活');
+      RG.fx.text(p.pos.x, p.pos.y - 50, '余温羽：复活', RG.PAL.legend, 18, true);
+      RG.ui.toast('余温羽触发：以 30% 生命复活');
       RG.audio.play('revive');
       return;
     }
@@ -1260,7 +1768,7 @@ window.RG = window.RG || {};
     const out = [];
     (game.enemies || []).forEach(function (e) {
       if (e.boss && !e.dead) {
-        out.push({ kind: 'boss', x: e.pos.x, y: e.pos.y, label: '王', color: RG.PAL.hp, r: M.bossRadius });
+        out.push({ kind: 'boss', x: e.pos.x, y: e.pos.y, label: '首', color: RG.PAL.hp, r: M.bossRadius });
       }
     });
     (game.crates || []).forEach(function (c) {
@@ -1884,6 +2392,7 @@ window.RG = window.RG || {};
     game.crates = [];
     game.walls = [];
     game.skillZones = [];
+    game.elementZones = [];
     game.wallGenCenter = null;
     game.offers = null;
     game.shopOffers = [];
@@ -1893,9 +2402,19 @@ window.RG = window.RG || {};
     game.pendingCorrupt = false;
     game.skillPityPending = 0;
     game.currentOfferForceSkill = false;
+    game.pendingScrolls = 0;
+    game.pendingPassiveScrolls = 0;
+    game.pendingPassivePandoras = 0;
+    game.pendingPandoras = 0;
+    game.pendingAssembly = null;
     game.timeline = [];
     game.routeOptions = [];
     game.routeElite = false;
+    game.firstBossDefeated = false;
+    game.affinityEventPending = false;
+    game.huntRouteCheckWave = -1;
+    game.huntRouteAvailable = false;
+    game.huntRouteChance = C.huntRouteChance;
     game.currentEvent = null;
     game.caravanRoot = null;
     game.caravanVisited = false;
@@ -1936,12 +2455,28 @@ window.RG = window.RG || {};
     return diff;
   }
 
+  function chooseMode(id) {
+    if (game.state !== 'MENU' || (id !== 'standard' && id !== 'beyond_life_death')) return null;
+    game.modeId = id;
+    RG.ui.renderMenu();
+    RG.audio.play('tap');
+    return id;
+  }
+
   function startRun() {
     resetRun();
     const saveData = RG.Save.load();
     const sigil = saveData.sigil ? RG.SIGILS.filter(function (s) { return s.id === saveData.sigil; })[0] : null;
     const roll = game.classRolls[game.classSelected];
     const p = RG.player.create(game.classSelected, roll, sigil || null);
+    let modeItem = null;
+    if (game.modeId === 'beyond_life_death') {
+      modeItem = RG.COLLECTIBLES.filter(function (item) { return item.id === 'beyond_life_death'; })[0];
+      if (!modeItem) throw new Error('超越生死模式缺少开局藏品');
+      p.collectibles.push(modeItem);
+      RG.player.recalc(p);
+      if (RG.Save && RG.Save.unlockItem) RG.Save.unlockItem('collectible', modeItem.id);
+    }
     game.player = p;
     p.pos.x = 0; p.pos.y = 0;
     game.camera.x = 0; game.camera.y = 0;
@@ -1955,7 +2490,160 @@ window.RG = window.RG || {};
     startLoop();
     const enRun = !!(RG.i18n && RG.i18n.lang === 'en');
     RG.ui.toast(p.cls.name + ' · ' + p.stats.maxHp + (enRun ? ' Health / ' : ' 生命 / ') + p.stats.atk + (enRun ? ' Attack' : ' 攻击') +
-      (sigil ? (enRun ? ' · Sigil "' + sigil.name + '"' : ' · 印记「' + sigil.name + '」') : ''));
+      (sigil ? (enRun ? ' · Sigil "' + sigil.name + '"' : ' · 印记「' + sigil.name + '」') : '') +
+      (modeItem ? (enRun ? ' · Beyond Life and Death Mode' : ' · 超越生死模式') : ''));
+  }
+
+  function saveRun() {
+    if (!game.player || game.state === 'MENU' || game.state === 'CLASS_SELECT') {
+      RG.ui.toast('当前没有可存档的战斗');
+      RG.audio.play('deny');
+      return false;
+    }
+    const ok = RG.Save.saveRun(game);
+    RG.ui.toast(ok ? ('存档成功 · 第 ' + game.wave + ' 波') : '存档失败');
+    RG.audio.play(ok ? 'confirm' : 'deny');
+    return ok;
+  }
+
+  function loadRun() {
+    if (!RG.Save || !RG.Save.loadRun) return false;
+    const snapshot = RG.Save.loadRun();
+    if (!snapshot) {
+      RG.ui.toast('没有可读取的存档');
+      RG.audio.play('deny');
+      return false;
+    }
+    stopLoop();
+    resetRun();
+
+    game.modeId = snapshot.modeId === 'beyond_life_death' ? 'beyond_life_death' : 'standard';
+    const diff = (RG.DIFFICULTIES || []).filter(function (item) {
+      return item.id === snapshot.difficultyId;
+    })[0];
+    if (diff) {
+      game.difficultyId = diff.id;
+      game.difficulty = diff;
+    } else if (game.difficulty) {
+      game.difficultyId = game.difficulty.id;
+    }
+    game.wave = snapshot.wave;
+    game.kills = snapshot.kills || 0;
+    game.eliteKills = snapshot.eliteKills || 0;
+    game.curseEvents = snapshot.curseEvents || 0;
+    game.bossCycle = snapshot.bossCycle || 1;
+    game.bossOrder = Array.isArray(snapshot.bossOrder) ? snapshot.bossOrder.slice() : RG.enemy.makeBossOrder();
+    game.routeElite = !!snapshot.routeElite;
+    game.lastEventId = snapshot.lastEventId || null;
+    game.bloodRites = snapshot.bloodRites || 0;
+    game.bloodAltarBroken = !!snapshot.bloodAltarBroken;
+    game.firstBossDefeated = !!snapshot.firstBossDefeated;
+
+    const ps = snapshot.player || {};
+    const sigil = ps.sigilId ? (RG.SIGILS || []).filter(function (item) { return item.id === ps.sigilId; })[0] : null;
+    const rolled = ps.base && ps.base.maxHp && ps.base.atk
+      ? { maxHp: ps.base.maxHp, atk: ps.base.atk, defense: ps.base.defense || 0 }
+      : RG.player.roll(snapshot.classId);
+    const p = RG.player.create(snapshot.classId, rolled, sigil || null);
+    p.level = snapshot.level || 1;
+    p.exp = ps.exp || 0;
+    p.gold = ps.gold || 0;
+    p.ceil = ps.ceil || 0;
+    p.levelHp = ps.levelHp || 0;
+    p.eventMaxHp = ps.eventMaxHp || 0;
+    p.base = Object.assign(p.base, ps.base || {});
+    p.add = Object.assign(p.add, ps.add || {});
+    p.mults = Object.assign(p.mults, ps.mults || {});
+    p.flags = Object.assign(p.flags, ps.flags || {});
+    p.shopMult = Object.assign(p.shopMult, ps.shopMult || {});
+    p.rerolls = ps.rerolls || 0;
+    p.resource = ps.resource ? Object.assign(p.resource, ps.resource) : p.resource;
+    p.pos = ps.pos ? { x: ps.pos.x || 0, y: ps.pos.y || 0 } : { x: 0, y: 0 };
+    p.facing = typeof ps.facing === 'number' ? ps.facing : -Math.PI / 2;
+    p.elementAffinity = ps.elementAffinity ? Object.assign({}, ps.elementAffinity) : null;
+    p.elementWind = ps.elementWind ? Object.assign({}, ps.elementWind) : { timer: 0 };
+    p.curseStacks = ps.curseStacks || 0;
+    p.passiveLv = Object.assign({}, ps.passiveLv || {});
+    p.passiveCd = Object.assign({}, ps.passiveCd || {});
+    p.passiveTimer = Object.assign({}, ps.passiveTimer || {});
+    p.buff = ps.buff ? Object.assign({}, ps.buff) : { atkMult: 1, timer: 0 };
+    p.guardTimer = ps.guardTimer || 0;
+    p.guardPct = ps.guardPct || 0;
+    p.slowTimer = ps.slowTimer || 0;
+    p.slowPct = ps.slowPct || 0;
+    p.suppress = ps.suppress ? Object.assign({}, ps.suppress) : null;
+    p.killSpeedStacks = ps.killSpeedStacks || 0;
+    p.killSpeedTimer = ps.killSpeedTimer || 0;
+    p.killGrowth = Object.assign({}, ps.killGrowth || {});
+    p.adrenalineTimer = ps.adrenalineTimer || 0;
+    p.comboTimer = ps.comboTimer || 0;
+    p.iframe = ps.iframe || 0;
+    p.hpFlash = ps.hpFlash || 0;
+    p.sigilGuard = ps.sigilGuard || 0;
+    p.revivesUsed = ps.revivesUsed || 0;
+    p.nextAttackCrit = !!ps.nextAttackCrit;
+    p.attackTimer = ps.attackTimer || 0;
+
+    p.collectibles = (ps.collectibles || []).map(function (id) {
+      return (RG.COLLECTIBLES || []).filter(function (item) { return item.id === id; })[0];
+    }).filter(function (item) { return !!item; });
+    p.curses = (ps.curses || []).map(function (id) {
+      return (RG.CURSES || []).filter(function (item) { return item.id === id; })[0];
+    }).filter(function (item) { return !!item; });
+
+    p.skills = [];
+    (ps.skills || []).forEach(function (slotData) {
+      let def = null;
+      if (slotData.assembly) {
+        const instance = RG.Assembly && RG.Assembly.deserialize
+          ? RG.Assembly.deserialize(slotData.assembly)
+          : null;
+        def = instance && instance.def ? instance.def : null;
+      }
+      if (!def && slotData.defId) {
+        def = (RG.SKILLS || []).filter(function (item) { return item.id === slotData.defId; })[0] || null;
+      }
+      if (!def) return;
+      p.skills.push({
+        def: def,
+        timer: slotData.timer || 0,
+        lv: slotData.lv || 1,
+        cdMax: slotData.cdMax || 0,
+        growth: Object.assign({ count: 0, range: 0, duration: 0, hits: 0 }, slotData.growth || {})
+      });
+    });
+
+    p.passives = [];
+    (ps.passives || []).forEach(function (passiveData) {
+      let def = null;
+      if (passiveData.passive && RG.Assembly && RG.Assembly.deserialize) {
+        const instance = RG.Assembly.deserialize(passiveData);
+        def = instance && instance.def ? instance.def : null;
+      }
+      if (!def && passiveData.defId) {
+        def = (RG.SKILLS || []).filter(function (item) { return item.id === passiveData.defId; })[0] || null;
+      }
+      if (def) p.passives.push(def);
+    });
+
+    RG.player.recalc(p);
+    if (ps.stats && typeof ps.stats.hp === 'number') {
+      p.stats.hp = Math.max(0, Math.min(p.stats.maxHp, ps.stats.hp));
+    }
+    p.dead = p.stats.hp <= 0;
+    game.player = p;
+    game.camera.x = p.pos.x;
+    game.camera.y = p.pos.y;
+
+    RG.wall.generateRun(game);
+    game.state = 'BATTLE';
+    RG.ui.showScreen(null);
+    startWave(snapshot.wave);
+    RG.ui.syncHUD(game);
+    RG.audio.play('confirm');
+    startLoop();
+    RG.ui.toast('存档读取成功 · 从第 ' + snapshot.wave + ' 波重新开始');
+    return true;
   }
 
   function gotoClassSelect(fromResult) {
@@ -2054,10 +2742,11 @@ window.RG = window.RG || {};
   function previewEquipSkill(id, castNow) {
     const pv = game.preview;
     const p = game.player;
-    if (!pv || !p) return false;
+    if (!pv || !p || pv.bossId) return false;
     const def = RG.SKILLS.filter(function (s) { return s.cls === pv.classId && s.id === id; })[0];
     if (!def) return false;
     pv.selectedSkill = def.id;
+    p.elementAffinity = pv.elementId ? { id: pv.elementId } : null;
     if (def.type === 'passive') {
       p.skills = [];
       return true;
@@ -2070,7 +2759,113 @@ window.RG = window.RG || {};
     return true;
   }
 
-  function startPreview(classId) {
+  function previewAffinity(id) {
+    const pv = game.preview;
+    if (game.state !== 'PREVIEW' || !pv || pv.bossId) return false;
+    if (id !== null && RG.ELEMENT_AFFINITY_ORDER.indexOf(id) < 0) return false;
+    pv.elementId = id;
+    if (game.player) game.player.elementAffinity = id ? { id: id } : null;
+    const selected = RG.SKILLS.filter(function (s) {
+      return s.cls === pv.classId && s.id === pv.selectedSkill;
+    })[0];
+    if (selected && selected.type === 'active') return previewEquipSkill(selected.id, true);
+    return true;
+  }
+
+  /* ---------- Boss 技能演示：复用真实 Boss 状态机，只保留单个技能的形态 ---------- */
+  /* 训练场只演示技能形态：去掉援军 / 分身 / 幻象，场上始终只有 4 只史莱姆靶子 + 1 个施法者 */
+  function previewSkillCopy(sk) {
+    const copy = Object.assign({}, sk, { rangePref: 'any' });
+    delete copy.spawnOnLand;   /* 黏液跃击落地分裂 */
+    delete copy.phantom;       /* 相位爆破幻象 */
+    delete copy.houndLine;     /* 穿云狙击猎犬 */
+    if (copy.kind === 'summon') {
+      copy.count = 0;
+      delete copy.raiseFromCorpses;
+      delete copy.noCorpseBuff;
+      delete copy.link;
+      delete copy.armorLink;
+      delete copy.grantArmor;
+    }
+    return copy;
+  }
+
+  function previewCasterDef(bossId, skillId) {
+    const src = RG.BOSSES[bossId];
+    if (!src || !src.skills[skillId]) return null;
+    const skills = {};
+    skills[skillId] = previewSkillCopy(src.skills[skillId]);
+    return {
+      name: src.name, title: src.title, color: src.color, type: src.type,
+      radius: src.radius, speed: 0, expMult: 1, firstDelay: 0,
+      skillIds: [skillId], utility: null, skills: skills,
+      /* 关闭所有会往场上加实体的机制，保持靶子固定 */
+      summon: { hpTriggers: [] },
+      enrage: { hp: 0, cdScale: 1, attackScale: 1 },
+      phaseSplit: null, swarm: null, boneArmor: null, resourceBurn: null
+    };
+  }
+
+  function spawnPreviewCaster(bossId, skillId) {
+    const pv = game.preview;
+    const def = previewCasterDef(bossId, skillId);
+    if (!pv || !game.player || !def) return null;
+    /* 每次换技能都重建施法者，顺手清掉上一次残留的弹体与地面区 */
+    game.enemies = game.enemies.filter(function (e) { return !e.previewCaster; });
+    game.projectiles = [];
+    game.hazards = [];
+    const e = RG.enemy.build(bossId, 1, {
+      boss: true, noLoot: true,
+      statMult: (game.difficulty && game.difficulty.statMult) || 1
+    });
+    e.bossDef = def;
+    e.bossTitle = def.title;
+    e.name = def.name;
+    e.color = def.color;
+    e.speed = 0; e.speedBase = 0;              /* 待机不追人；冲锋 / 盾墙位移仍读技能配置 */
+    e.ai = 'wander';
+    e.attackTimer = Number.POSITIVE_INFINITY;  /* 不接触攻击玩家 */
+    e.spawnT = 0;
+    e.previewCaster = true;
+    /* 放在玩家右上侧：锁定落点罩住中央靶群，圆形 AoE / 冲锋也能覆盖训练场 */
+    const a = -Math.PI / 4;
+    const dist = 190;
+    e.pos.x = game.player.pos.x + Math.cos(a) * dist;
+    e.pos.y = game.player.pos.y + Math.sin(a) * dist;
+    e.homeX = e.pos.x; e.homeY = e.pos.y;
+    const bst = e.bossState;
+    bst.phase = 'idle';
+    bst.cd = 0;                                /* 下一帧立即进入预警 */
+    bst.castCount = 0;
+    bst.lastSkill = null;
+    bst.summoned = [];
+    bst.enraged = false;
+    bst.staggerTimer = 0;
+    bst.followupTimer = 0;
+    bst.cancelSkill = false;
+    game.enemies.push(e);
+    pv.caster = e;
+    pv.casterBossId = bossId;
+    pv.casterSkillId = skillId;
+    return e;
+  }
+
+  function previewBossSkill(bossId, skillId) {
+    if (game.state !== 'PREVIEW' || !game.preview) return false;
+    const pv = game.preview;
+    if (pv.bossId !== bossId || !RG.BOSSES[bossId] || !RG.BOSSES[bossId].skills[skillId]) return false;
+    if (!spawnPreviewCaster(bossId, skillId)) return false;
+    pv.selectedSkill = skillId;
+    if (RG.ui.syncPreview) RG.ui.syncPreview(game);
+    return true;
+  }
+
+  function startPreview(key) {
+    const isBoss = typeof key === 'string' && key.indexOf('boss:') === 0;
+    const bossId = isBoss ? key.slice(5) : null;
+    if (isBoss && !RG.BOSSES[bossId]) return null;
+    /* Boss 演示沿用当前职业的玩家作为锁定锚点；首次进入默认战士 */
+    const classId = isBoss ? ((game.preview && game.preview.classId) || 'melee') : key;
     const cls = RG.CLASSES[classId];
     if (!cls) return null;
     stopLoop();
@@ -2080,10 +2875,14 @@ window.RG = window.RG || {};
     game.preview = {
       classId: classId,
       className: cls.name,
+      sourceKey: key,
+      bossId: bossId,
+      caster: null, casterBossId: null, casterSkillId: null,
       diffName: (game.difficulty && game.difficulty.name) || '普通',
       dummies: [],
       stats: null,
-      selectedSkill: null
+      selectedSkill: null,
+      elementId: null
     };
     const p = RG.player.create(classId, previewRoll(classId), null);
     p.pos.x = 0;
@@ -2099,8 +2898,14 @@ window.RG = window.RG || {};
     });
     for (let i = 0; i < game.preview.dummies.length; i++) spawnPreviewSlime(i);
 
-    const first = RG.SKILLS.filter(function (s) { return s.cls === classId && s.type === 'active'; })[0];
-    if (first) previewEquipSkill(first.id, false);
+    if (isBoss) {
+      const firstSkill = RG.BOSSES[bossId].skillIds[0];
+      spawnPreviewCaster(bossId, firstSkill);
+      game.preview.selectedSkill = firstSkill;
+    } else {
+      const first = RG.SKILLS.filter(function (s) { return s.cls === classId && s.type === 'active'; })[0];
+      if (first) previewEquipSkill(first.id, false);
+    }
 
     RG.fx.reset();
     RG.ui.showScreen('preview');
@@ -2123,6 +2928,7 @@ window.RG = window.RG || {};
     game.hazards = [];
     game.corpses = [];
     game.skillZones = [];
+    game.elementZones = [];
     game.preview = null;
     RG.fx.reset();
     RG.ui.renderMenu();
@@ -2151,6 +2957,8 @@ window.RG = window.RG || {};
       p.iframe = 0;
     }
     RG.enemy.updateAll(game, dt);
+    /* Boss 技能演示会生成脉冲 / 酸池 / 箭雨 / 环带等地面区，训练场也要照常结算 */
+    if (RG.enemy.updateHazards) RG.enemy.updateHazards(game, dt);
     RG.proj.update(game, dt);
     RG.fx.update(dt);
     game.orbs = [];
@@ -2165,6 +2973,7 @@ window.RG = window.RG || {};
         return true;
       });
     }
+    if (pv.caster && pv.caster.dead) pv.caster = null;
 
     pv.dummies.forEach(function (d, i) {
       if (!d.alive) {
@@ -2197,6 +3006,7 @@ window.RG = window.RG || {};
     game.hazards = [];
     game.corpses = [];
     game.skillZones = [];
+    game.elementZones = [];
     game.preview = null;
     RG.ui.renderMenu();
     RG.ui.showScreen('menu');
@@ -2305,7 +3115,7 @@ window.RG = window.RG || {};
     openCodex: openCodex, closeCodex: closeCodex, toggleCodexBan: toggleCodexBan,
     unlockSigil: unlockSigil,
     selectClass: selectClass, rerollClass: rerollClass,
-    confirmClass: startRun, startRun: startRun, chooseDifficulty: chooseDifficulty,
+    confirmClass: startRun, startRun: startRun, chooseDifficulty: chooseDifficulty, chooseMode: chooseMode,
     chooseCard: chooseCard, rerollOffers: rerollOffers, skipOffer: skipOffer,
     lockCard: lockCard, replaceWith: replaceWith,
     buyShopItem: buyShopItem, closeShop: closeShop,
@@ -2315,7 +3125,13 @@ window.RG = window.RG || {};
     openPreview: openPreview, closePreview: closePreview, previewClass: startPreview,
     previewSkill: function (id) { return previewEquipSkill(id, true); },
     previewPickSkill: function (id) { return previewEquipSkill(id, false); },
-    togglePause: togglePause, resume: resume, castSkill: castSkill
+    previewAffinity: previewAffinity,
+    previewBossSkill: previewBossSkill,
+    togglePause: togglePause, resume: resume, castSkill: castSkill,
+    saveRun: saveRun, loadRun: loadRun,
+    openAssembly: openAssembly, confirmAssembly: confirmAssembly,
+    cancelAssembly: cancelAssembly, discardAssembly: discardAssembly,
+    chooseAssemblyCandidate: chooseAssemblyCandidate
   };
 
   /* 供测试使用的最小接口 */
@@ -2325,6 +3141,8 @@ window.RG = window.RG || {};
     simulatePreview: simulatePreview, preview: startPreview,
     resize: resize, rebindLoop: rebindLoop,
     openRoute: openRoute, makeRouteOptions: makeRouteOptions, openEvent: openEvent,
+    pickEvent: pickEvent, canDestroyEvent: canDestroyEvent,
+    routeDue: routeDue, autoAdvanceWave: autoAdvanceWave, updateWave: updateWave,
     edgeMarkers: collectEdgeMarkers
   };
 

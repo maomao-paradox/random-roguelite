@@ -191,6 +191,19 @@ check('首页四档难度：普通默认高亮，可切换并回写 game', funct
   grid.children[0].click();
   assert(RG.game.difficultyId === 'normal', '切回普通失败，当前 ' + RG.game.difficultyId);
 });
+check('首页游玩模式：标准模式默认，超越生死模式可选', function () {
+  const grid = nodes['mode-grid'];
+  assert(grid && grid.children.length === 2, '游玩模式卡片数量异常');
+  assert(grid.children[0].children[0].textContent === '标准模式' && grid.children[0]._class.has('is-on'),
+    '标准模式应为默认选项');
+  assert(grid.children[1].children[0].textContent === '超越生死', '缺少超越生死模式');
+  grid.children[1].click();
+  assert(RG.game.modeId === 'beyond_life_death', '选择超越生死模式未更新游戏状态');
+  assert(nodes['mode-grid'].children[1]._class.has('is-on'), '超越生死模式未显示选中态');
+  nodes['mode-grid'].children[0].click();
+  assert(RG.game.modeId === 'standard' && nodes['mode-grid'].children[0]._class.has('is-on'),
+    '切回标准模式失败');
+});
 
 console.log('\n[UI-1.5] 图鉴预览与禁用');
 check('主菜单右上角：藏品 / 诅咒各 6 格，未解锁为黑 ?', function () {
@@ -202,7 +215,7 @@ check('主菜单右上角：藏品 / 诅咒各 6 格，未解锁为黑 ?', funct
   assert(curStrip.children.length === 6, '诅咒预览格数 ' + curStrip.children.length);
   assert(colStrip.children[0].textContent === '?', '未解锁藏品应显示 ?');
   assert(colStrip.children[0]._class.has('is-locked'), '未解锁藏品缺 is-locked');
-  assert(nodes['codex-progress'].textContent.indexOf('藏品 0 / 56') >= 0, '进度文案 ' + nodes['codex-progress'].textContent);
+  assert(nodes['codex-progress'].textContent.indexOf('藏品 0 / 59') >= 0, '进度文案 ' + nodes['codex-progress'].textContent);
   assert(nodes['codex-ban-summary'].textContent === '禁用 0 / 3 · 0 / 3', '禁用摘要 ' + nodes['codex-ban-summary'].textContent);
 });
 
@@ -246,13 +259,15 @@ check('已解锁卡片可查看参数并禁用 / 取消禁用', function () {
 });
 
 console.log('\n[UI-1.6] 首页角色技能预览');
-check('点击技能预览：三职业标签 / 4 只史莱姆 / 主动立即施放 / 返回首页', function () {
+check('点击技能预览：三职业 + 6 Boss 标签 / 4 只史莱姆 / 主动立即施放 / 返回首页', function () {
   nodes['btn-preview'].click();
   const g = RG.game;
   assert(g.state === 'PREVIEW', '打开预览后状态 ' + g.state);
   assert(nodes['screen-preview']._class.has('is-open'), '预览屏未打开');
   assert(!nodes['screen-menu']._class.has('is-open'), '主菜单未隐藏');
-  assert(nodes['preview-tabs'].children.length === 3, '职业标签数 ' + nodes['preview-tabs'].children.length);
+  const tabCount = 3 + Object.keys(RG.BOSSES).length;
+  assert(nodes['preview-tabs'].children.length === tabCount,
+    '标签数应为 3 职业 + 6 Boss，实际 ' + nodes['preview-tabs'].children.length);
   assert(nodes['preview-tabs'].children[0]._class.has('is-on'), '默认职业标签未高亮');
   const skillCount = RG.SKILLS.filter(function (s) { return s.cls === 'melee'; }).length;
   assert(nodes['preview-skills'].children.length === skillCount, '战士技能卡 ' + nodes['preview-skills'].children.length);
@@ -261,6 +276,8 @@ check('点击技能预览：三职业标签 / 4 只史莱姆 / 主动立即施�
     nodes['preview-stat'].textContent.indexOf('ATK 5') >= 0, '数值行 ' + nodes['preview-stat'].textContent);
   assert(nodes['preview-count'].textContent === '史莱姆 4 / 4', '计数行 ' + nodes['preview-count'].textContent);
   assert(g.enemies.length === 4, '预览敌人 ' + g.enemies.length);
+  assert(nodes['preview-elements'].querySelectorAll('.preview-element').length === 7,
+    '主动技能应提供无派系和六种元素选项');
 
   nodes['preview-tabs'].children[1].click();
   assert(g.preview.classId === 'archer', '未切到游侠预览');
@@ -276,6 +293,33 @@ check('点击技能预览：三职业标签 / 4 只史莱姆 / 主动立即施�
   assert(g.projectiles.length > 0, '点击主动技能后没有生成弹体');
   assert(g.preview.selectedSkill === 'multi_shot', '点击后没有选中技能');
   assert(nodes['preview-detail'].textContent.indexOf('多重射击') >= 0, '详情行 ' + nodes['preview-detail'].textContent);
+  const lightning = nodes['preview-elements'].children.filter(function (option) {
+    return option.dataset.element === 'lightning';
+  })[0];
+  assert(lightning, '技能元素选项缺少雷派系');
+  lightning.click();
+  assert(g.preview.elementId === 'lightning' && g.player.elementAffinity.id === 'lightning',
+    '切换雷派系后演示角色未应用元素');
+  assert(nodes['preview-elements'].children.filter(function (option) {
+    return option.dataset.element === 'lightning';
+  })[0]._class.has('is-on'), '当前元素选项未高亮');
+
+  /* Boss 标签：技能卡来自 boss.skillIds，临时施法者不计入 4 只史莱姆靶子 */
+  const bossTab = nodes['preview-tabs'].children.filter(function (c) { return c.dataset.cls === 'boss:heavy'; })[0];
+  assert(bossTab, '缺少重装统领 Boss 标签');
+  assert(bossTab._class.has('is-boss'), 'Boss 标签缺少 is-boss 标记');
+  bossTab.click();
+  assert(g.preview.bossId === 'heavy', '未切到重装统领预览');
+  assert(nodes['preview-skills'].children.length === RG.BOSSES.heavy.skillIds.length,
+    'Boss 技能卡数 ' + nodes['preview-skills'].children.length);
+  assert(nodes['preview-skills'].children[0].dataset.bossSkill === RG.BOSSES.heavy.skillIds[0],
+    'Boss 技能卡未带 bossSkill 标记');
+  assert(g.enemies.filter(function (e) { return !e.dead && e.previewCaster; }).length === 1,
+    'Boss 预览应存在 1 个临时施法者');
+  assert(g.enemies.filter(function (e) { return !e.dead && !e.previewCaster; }).length === 4,
+    'Boss 预览靶子应仍为 4 只史莱姆');
+  assert(nodes['preview-count'].textContent === '史莱姆 4 / 4', 'Boss 预览计数 ' + nodes['preview-count'].textContent);
+  assert(nodes['preview-elements'].children.length === 0, 'Boss 技能不应显示玩家派系选项');
 
   nodes['btn-preview-close'].click();
   assert(g.state === 'MENU', '关闭预览后状态 ' + g.state);
@@ -568,7 +612,7 @@ check('悬停技能 / 收藏品 / 诅咒显示细节 tooltip', function () {
     nodes['pause-collects'].children[0].dispatch('mouseenter', { clientX: 240, clientY: 300 });
     assert(nodes['tip']._class.has('is-on'), '收藏品悬停未出现 tooltip');
     const t1 = tipText();
-    assert(t1.indexOf('吸血鬼之牙') >= 0, 'tooltip 标题不对: ' + t1[0]);
+    assert(t1.indexOf('未寒之牙') >= 0, 'tooltip 标题不对: ' + t1[0]);
     assert(t1.some(function (t) { return t.indexOf('吸血') >= 0 && t.indexOf('+') === 0; }), '收藏品效果行缺失');
 
     nodes['pause-curses'].children[0].dispatch('mouseenter', { clientX: 240, clientY: 300 });
@@ -630,6 +674,8 @@ check('路线面板：两张卡、稳推 / 绕路配色与点击结算', functio
   nodes['btn-confirm-class'].click();
   const g = RG.game;
   g.wave = 3;
+  g.huntRouteCheckWave = 3;
+  g.huntRouteAvailable = false;
   g.state = 'BATTLE';
   g.player.gold = 0;
   RG.sim.openRoute();
@@ -637,10 +683,10 @@ check('路线面板：两张卡、稳推 / 绕路配色与点击结算', functio
   assert(nodes['screen-route']._class.has('is-open'), '路线屏未打开');
   assert(nodes['route-grid'].children.length === 2, '路线卡 ' + nodes['route-grid'].children.length);
   assert(nodes['route-grid'].children[0]._class.has('route-safe'), '稳推卡配色');
-  assert(nodes['route-grid'].children[1]._class.has('route-shop'), '第 3 波绕路卡应为补给站');
+  assert(nodes['route-grid'].children[1]._class.has('route-mystery'), '第 3 波绕路卡应为未知事件');
   const texts = [];
   walk(nodes['route-grid'], function (n) { if (n._text) texts.push(n._text); });
-  assert(texts.indexOf('继续深入') >= 0 && texts.indexOf('绕行补给站') >= 0, '路线卡标题缺失: ' + texts.join('|'));
+  assert(texts.indexOf('继续深入') >= 0 && texts.indexOf('绕行未知之地') >= 0, '路线卡标题缺失: ' + texts.join('|'));
   nodes['route-grid'].children[0].click();
   assert(g.state === 'BATTLE' && g.wave === 4, '点击稳推未进入第 4 波');
   assert(g.player.gold === 10, '稳推金币 ' + g.player.gold);
@@ -648,14 +694,17 @@ check('路线面板：两张卡、稳推 / 绕路配色与点击结算', functio
 
 check('事件面板：三张选项卡、置灰态与选择后回战斗', function () {
   const g = RG.game;
-  g.wave = 2;
+  g.wave = 3;
+  g.huntRouteCheckWave = 3;
+  g.huntRouteAvailable = false;
   g.state = 'BATTLE';
   RG.sim.openRoute();
   assert(g.state === 'ROUTE', '状态 ' + g.state);
   nodes['route-grid'].children[1].click();
   assert(g.state === 'EVENT', '点击事件卡后状态 ' + g.state);
   assert(nodes['screen-event']._class.has('is-open'), '事件屏未打开');
-  assert(nodes['event-grid'].children.length === 3, '事件选项 ' + nodes['event-grid'].children.length);
+  const expectedOptions = g.currentEvent.id === 'element_attunement' ? 4 : 3;
+  assert(nodes['event-grid'].children.length === expectedOptions, '事件选项 ' + nodes['event-grid'].children.length);
   assert(nodes['event-title'].textContent.length > 0 && nodes['event-text'].textContent.length > 0, '事件文案缺失');
   assert(nodes['event-grid'].children[0]._class.has('event-option'), '选项缺 event-option 类');
 

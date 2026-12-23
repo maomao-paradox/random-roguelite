@@ -16,10 +16,15 @@ RG.skill = (function () {
     return null;
   }
 
-  function costValue(def) {
+  function costValue(p, def) {
     if (!def.cost) return 0;
-    if (typeof def.cost === 'number') return def.cost;
-    return def.cost.rage || def.cost.combo || def.cost.mana || 0;
+    let cost = typeof def.cost === 'number'
+      ? def.cost : (def.cost.rage || def.cost.combo || def.cost.mana || 0);
+    if (def.type === 'active' && p.resource.type === 'combo' &&
+        (p.passives || []).some(function (passive) { return passive.id === 'wind_step'; })) {
+      cost = Math.max(0, cost - 1);
+    }
+    return cost;
   }
 
   function findTarget(p, game, range) {
@@ -148,28 +153,83 @@ RG.skill = (function () {
 
   /* 圆形范围伤害：敌人 + 补给箱统一走这里，保证新技能也能打箱 */
   function areaDamage(p, game, x, y, radius, mult, opts) {
+    const areaOpts = Object.assign({}, opts || { skill: true }, { area: true, areaRadius: radius });
     game.enemies.forEach(function (e) {
       if (e.dead) return;
       if (U.dist(x, y, e.pos.x, e.pos.y) <= radius + e.r) {
-        RG.combat.dealDamage(p, e, mult, game, opts || { skill: true });
+        RG.combat.dealDamage(p, e, mult, game, areaOpts);
       }
     });
     if (game.crates && RG.crate) {
       RG.crate.hitInRadius(game, x, y, radius, function (c) {
-        RG.combat.dealDamage(p, c, mult, game, opts || { skill: true });
+        RG.combat.dealDamage(p, c, mult, game, areaOpts);
       });
     }
     /* 围墙单片：范围技能可拆墙，但每片独立结算 */
     if (game.walls && RG.wall) {
       RG.wall.hitInRadius(game, x, y, radius, function (pc) {
-        RG.combat.dealDamage(p, pc, mult, game, opts || { skill: true });
+        RG.combat.dealDamage(p, pc, mult, game, areaOpts);
       });
     }
   }
 
+  function triggerAffinityChain(game, hitEnemy, cfg, sourceOpts) {
+    const p = game.player;
+    if (!p || !cfg || !hitEnemy || !game.enemies) return;
+    const color = RG.ELEMENTS.lightning.color;
+    const visited = {};
+    visited[hitEnemy.id] = true;
+    let from = { x: hitEnemy.pos.x, y: hitEnemy.pos.y };
+    let jumpMult = cfg.chainMult;
+    const chains = Math.max(0, cfg.chainCount || 0);
+    for (let i = 0; i < chains; i++) {
+      let best = null, bestD = cfg.chainRange;
+      game.enemies.forEach(function (e) {
+        if (e.dead || visited[e.id]) return;
+        const d = U.dist(from.x, from.y, e.pos.x, e.pos.y);
+        if (d <= bestD) { bestD = d; best = e; }
+      });
+      if (!best) break;
+      visited[best.id] = true;
+      RG.fx.bolt(from.x, from.y, best.pos.x, best.pos.y, color, 0.32);
+      RG.combat.dealDamage(p, best, jumpMult, game, {
+        skill: !!sourceOpts.skill,
+        skillPower: sourceOpts.skillPower || 1,
+        element: 'lightning',
+        color: color,
+        noAffinity: true
+      });
+      from = { x: best.pos.x, y: best.pos.y };
+      jumpMult *= cfg.chainFalloff;
+    }
+    if (chains > 0) game.shake = Math.max(game.shake, 3);
+  }
+
+  function updateElementZones(p, dt, game) {
+    const zones = game.elementZones || [];
+    for (let i = 0; i < zones.length; i++) {
+      const z = zones[i];
+      if (z.dead) continue;
+      z.timer -= dt;
+      z.tick -= dt;
+      while (z.tick <= 0 && z.timer > 0) {
+        z.tick += z.interval;
+        game.enemies.forEach(function (e) {
+          if (e.dead || U.dist(z.x, z.y, e.pos.x, e.pos.y) > z.radius + e.r) return;
+          RG.combat.dealDamage(p, e, z.dps * z.interval / Math.max(1, p.stats.atk), game, {
+            element: 'fire', color: RG.ELEMENTS.fire.color,
+            silent: true, fromBurn: true, noAffinity: true, noLifesteal: true
+          });
+        });
+      }
+      if (z.timer <= 0) z.dead = true;
+    }
+    game.elementZones = zones.filter(function (z) { return !z.dead; });
+  }
+
   /* 冲撞走廊：沿线段 width 半宽内结算，敌人击退 + 补给箱吃伤害 */
   function lineDamage(p, game, x1, y1, x2, y2, width, mult, dir, knock, opts) {
-    opts = opts || { skill: true };
+    opts = Object.assign({}, opts || { skill: true }, { area: true, areaRadius: width });
     game.enemies.forEach(function (e) {
       if (e.dead) return;
       if (U.pointSegDist(e.pos.x, e.pos.y, x1, y1, x2, y2) <= width + e.r) {
@@ -237,11 +297,16 @@ RG.skill = (function () {
     return -Math.PI / 2;
   }
 
-  function moveDir(p) {
+  /* 逃生型位移（翻滚 / 闪现）的方向判定：
+     有移动输入时完全按玩家输入走——拉扯时按后退就是后退，按侧移就是侧移；
+     没有输入时背向最近敌人兜底，避免「点技能就冲到敌人脸上」。
+     与 aimDir 刻意分开：战士的冲撞是攻击性位移，仍用 aimDir 冲向敌人。 */
+  function escapeDir(p, game) {
     const axis = RG.Input && RG.Input.axis ? RG.Input.axis() : null;
     if (axis && axis.active) return Math.atan2(axis.y, axis.x);
-    const target = RG.game && RG.game.player ? RG.game.player : null;
-    return -Math.PI / 2;
+    const target = RG.player.nearestEnemy(p, game, Math.max(RG.CFG.targetAcquireRange, p.stats.range, 600));
+    if (target) return U.angleTo(p.pos.x, p.pos.y, target.pos.x, target.pos.y) + Math.PI;
+    return (typeof p.facing === 'number' ? p.facing : -Math.PI / 2) + Math.PI;
   }
 
   /* 获得技能：被动直接生效；主动占槽，满 3 需替换 */
@@ -267,10 +332,12 @@ RG.skill = (function () {
   }
 
   function update(p, dt, game) {
+    if (RG.Assembly && RG.Assembly.updatePassive) RG.Assembly.updatePassive(p, dt, game);
     p.skills.forEach(function (s) {
       if (s.timer > 0) s.timer = Math.max(0, s.timer - dt);
     });
     if (game && game.skillZones) updateZones(p, dt, game);
+    if (game && game.elementZones) updateElementZones(p, dt, game);
 
     /* 冲撞前摇：到点才真正突进 */
     if (p.windup) {
@@ -346,7 +413,7 @@ RG.skill = (function () {
             if (e.dead) return;
             const d = U.dist(z.x, z.y, e.pos.x, e.pos.y);
             if (d > 8 && d <= pullR + e.r) {
-              const pull = Math.min(d - 4, 170 * dt);
+              const pull = Math.min(d - 4, (z.pullSpeed || 170) * dt);
               e.pos.x += (z.x - e.pos.x) / d * pull;
               e.pos.y += (z.y - e.pos.y) / d * pull;
               if (RG.wall) RG.wall.resolveCircle(e, e.r, game);
@@ -379,7 +446,7 @@ RG.skill = (function () {
         /* 预警结束后按间隔落下多波箭雨；升级的额外波次在这里兑现 */
         z.age += dt;
         while (!z.dead && z.index < z.points.length &&
-               z.age >= (z.delay || 0.6) + z.index * (z.interval || 0.2)) {
+          z.age >= (z.delay || 0.6) + z.index * (z.interval || 0.2)) {
           const pt = z.points[z.index];
           RG.fx.burst(z.x + pt.ox, z.y + pt.oy, RG.PAL.combo, 4, 16);
           RG.audio.play('hit');
@@ -398,7 +465,7 @@ RG.skill = (function () {
     const s = p.skills[slotIndex];
     if (!s) return { ok: false, reason: '无技能' };
     if (s.timer > 0) return { ok: false, reason: '冷却中' };
-    const cost = costValue(s.def);
+    const cost = costValue(p, s.def);
     if (cost > 0 && p.resource.cur < cost) {
       return { ok: false, reason: p.resource.name + '不足' };
     }
@@ -419,7 +486,7 @@ RG.skill = (function () {
     const def = s.def;
     const lv = s.lv || 1;
     const pwr = power(s);
-    const cost = costValue(def);
+    const cost = costValue(p, def);
     const dir = aimDir(p, game);
     p.facing = dir;
     growthOf(s);
@@ -441,6 +508,11 @@ RG.skill = (function () {
     p._skillPower = pwr;
     p._skillElement = RG.elementOfSkill(def);
 
+    if (def.assembled && RG.Assembly && RG.Assembly.castAssembly) {
+      RG.Assembly.castAssembly(p, s, game, dir);
+      return true;
+    }
+
     switch (def.id) {
       case 'whirlwind': {
         RG.audio.play('swing');
@@ -449,7 +521,7 @@ RG.skill = (function () {
         game.enemies.forEach(function (e) {
           if (e.dead) return;
           if (U.dist(p.pos.x, p.pos.y, e.pos.x, e.pos.y) <= radius + e.r) {
-            RG.combat.dealDamage(p, e, def.mult, game, { skill: true });
+            RG.combat.dealDamage(p, e, def.mult, game, { skill: true, area: true, areaRadius: radius });
           }
         });
         if (game.crates && RG.crate) {
@@ -467,7 +539,7 @@ RG.skill = (function () {
         game.enemies.forEach(function (e) {
           if (e.dead) return;
           if (U.inCone(e.pos.x, e.pos.y, p.pos.x, p.pos.y, dir, Math.PI / 3, radius + e.r)) {
-            RG.combat.dealDamage(p, e, def.mult, game, { skill: true });
+            RG.combat.dealDamage(p, e, def.mult, game, { skill: true, area: true, areaRadius: radius });
             e.pos.x += Math.cos(dir) * 60;
             e.pos.y += Math.sin(dir) * 60;
           }
@@ -478,15 +550,6 @@ RG.skill = (function () {
           });
         }
         game.shake = Math.max(game.shake, 6);
-        break;
-      }
-      case 'war_cry': {
-        RG.audio.play('cry');
-        const buffAtk = 1 + (def.buff.atk_mult - 1) * pwr;
-        p.buff.atkMult = buffAtk;
-        p.buff.timer = def.buff.dur * growthDur(s);
-        RG.fx.ring(p.pos.x, p.pos.y, 80, RG.PAL.rage);
-        RG.fx.text(p.pos.x, p.pos.y - 44, '攻击 +' + Math.round((buffAtk - 1) * 100) + '%', RG.PAL.rage, 16, true);
         break;
       }
       case 'multi_shot': {
@@ -509,7 +572,7 @@ RG.skill = (function () {
       }
       case 'roll': {
         RG.audio.play('dash');
-        const d = moveDir(p);
+        const d = escapeDir(p, game);
         const dist = def.dash * dashScale(lv) * growthRange(s);
         let tx = p.pos.x + Math.cos(d) * dist;
         let ty = p.pos.y + Math.sin(d) * dist;
@@ -519,8 +582,10 @@ RG.skill = (function () {
         }
         p.pos.x = tx;
         p.pos.y = ty;
+        p.facing = d;
         p.iframe = Math.max(p.iframe, def.iframe + iframeBonus(lv));
         RG.fx.ring(p.pos.x, p.pos.y, 30, p.cls.color);
+        p.nextAttackCrit = true;
         break;
       }
       case 'fireball': {
@@ -541,7 +606,9 @@ RG.skill = (function () {
         game.enemies.forEach(function (e) {
           if (e.dead) return;
           if (U.dist(p.pos.x, p.pos.y, e.pos.x, e.pos.y) <= radius + e.r) {
-            RG.combat.dealDamage(p, e, def.mult, game, { skill: true, color: RG.PAL.mana });
+            RG.combat.dealDamage(p, e, def.mult, game, {
+              skill: true, area: true, areaRadius: radius, color: RG.PAL.mana
+            });
             RG.enemy.applySlow(e, slow, def.slowDur || 2);
           }
         });
@@ -554,7 +621,7 @@ RG.skill = (function () {
       }
       case 'blink': {
         RG.audio.play('blink');
-        const d = aimDir(p, game);
+        const d = escapeDir(p, game);
         const dist = def.dash * dashScale(lv) * growthRange(s);
         let tx = p.pos.x + Math.cos(d) * dist;
         let ty = p.pos.y + Math.sin(d) * dist;
@@ -564,16 +631,22 @@ RG.skill = (function () {
         }
         p.pos.x = tx;
         p.pos.y = ty;
+        p.facing = d;
         p.iframe = Math.max(p.iframe, def.iframe + iframeBonus(lv));
-        RG.fx.ring(p.pos.x, p.pos.y, 34, RG.PAL.mana);
-        break;
-      }
-      case 'axe_throw': {
-        RG.audio.play('swing');
-        const axes = 1 + growthCount(s);
-        for (let i = 0; i < axes; i++) {
-          RG.proj.spawnSkillArrow(p, game, dir + (i - (axes - 1) / 2) * 0.08, def.mult, { rangeScale: growthRange(s) });
-        }
+        const radius = (def.radius || 100) * growthRange(s);
+        const color = (RG.ELEMENTS[RG.elementOfSkill(def)] || {}).color || RG.PAL.mana;
+        RG.fx.ring(p.pos.x, p.pos.y, radius, color);
+        game.enemies.forEach(function (e) {
+          if (e.dead || U.dist(p.pos.x, p.pos.y, e.pos.x, e.pos.y) > radius + e.r) return;
+          RG.combat.dealDamage(p, e, def.mult || 0.5, game, {
+            skill: true, area: true, areaRadius: radius, skillPower: pwr,
+            element: RG.elementOfSkill(def), color: color
+          });
+          const away = U.norm(e.pos.x - p.pos.x, e.pos.y - p.pos.y);
+          const knockDir = away.x || away.y ? Math.atan2(away.y, away.x) : d;
+          e.pos.x += Math.cos(knockDir) * (def.knock || 50);
+          e.pos.y += Math.sin(knockDir) * (def.knock || 50);
+        });
         break;
       }
       case 'ground_slam': {
@@ -584,7 +657,9 @@ RG.skill = (function () {
         game.enemies.forEach(function (e) {
           if (e.dead) return;
           if (U.inCone(e.pos.x, e.pos.y, p.pos.x, p.pos.y, dir, half, radius + e.r)) {
-            RG.combat.dealDamage(p, e, def.mult, game, { skill: true, color: RG.PAL.rage });
+            RG.combat.dealDamage(p, e, def.mult, game, {
+              skill: true, area: true, areaRadius: radius, color: RG.PAL.rage
+            });
             e.pos.x += Math.cos(dir) * (def.knock || 40);
             e.pos.y += Math.sin(dir) * (def.knock || 40);
           }
@@ -595,18 +670,6 @@ RG.skill = (function () {
           });
         }
         game.shake = Math.max(game.shake, 8);
-        break;
-      }
-      case 'blood_frenzy': {
-        const hpCost = Math.min(Math.max(1, Math.round(p.stats.maxHp * (def.hpCost || 0.12))),
-          Math.max(1, p.stats.hp - 1));
-        p.stats.hp -= hpCost;
-        RG.audio.play('cry');
-        const buffAtk = 1 + (def.buff.atk_mult - 1) * pwr;
-        p.buff.atkMult = buffAtk;
-        p.buff.timer = def.buff.dur * growthDur(s);
-        RG.fx.ring(p.pos.x, p.pos.y, 70, RG.PAL.hp);
-        RG.fx.text(p.pos.x, p.pos.y - 44, '血怒 攻击 ×' + buffAtk.toFixed(2) + '（-' + hpCost + ' HP）', RG.PAL.hp, 15, true);
         break;
       }
       case 'explosive_arrow': {
@@ -719,7 +782,8 @@ RG.skill = (function () {
           hits: (def.hits || 5) + growthHits(s),
           range: Math.max(120, (p.stats.range || 520) * growthRange(s)),
           element: RG.elementOfSkill(def),
-          skillPower: pwr
+          skillPower: pwr,
+          falloff: def.falloff
         });
         break;
       }
@@ -733,19 +797,6 @@ RG.skill = (function () {
         };
         RG.fx.ring(p.pos.x, p.pos.y, 68, RG.PAL.rage);
         RG.fx.text(p.pos.x, p.pos.y - 46, '彗星环绕 ' + Math.round((def.dur || 10) * growthDur(s)) + 's', RG.PAL.rage, 15, true);
-        break;
-      }
-      case 'wave_bolt': {
-        RG.audio.play('bolt');
-        const bolts = 1 + growthCount(s);
-        for (let i = 0; i < bolts; i++) {
-          RG.proj.spawnWaveBolt(p, game, dir + (i - (bolts - 1) / 2) * 0.06, def.mult, {
-            pierce: (def.pierce || 2) + growthHits(s),
-            amp: 26 * growthRange(s),
-            wavelength: 150 * growthRange(s),
-            rangeScale: growthRange(s)
-          });
-        }
         break;
       }
       case 'arcane_boomerang': {
@@ -766,7 +817,9 @@ RG.skill = (function () {
         game.enemies.forEach(function (e) {
           if (e.dead) return;
           if (U.inCone(e.pos.x, e.pos.y, p.pos.x, p.pos.y, dir, half, radius + e.r)) {
-            RG.combat.dealDamage(p, e, def.mult, game, { skill: true, color: RG.PAL.rage });
+            RG.combat.dealDamage(p, e, def.mult, game, {
+              skill: true, area: true, areaRadius: radius, color: RG.PAL.rage
+            });
             RG.enemy.applyArmorBreak(e, def.armorBreak || 0.3, def.armorBreakDur || 4);
           }
         });
@@ -816,12 +869,6 @@ RG.skill = (function () {
         game.shake = Math.max(game.shake, 7);
         break;
       }
-      case 'poison_arrow': {
-        RG.audio.play('bow');
-        const poisonDps = p.stats.atk * (def.poison || 0.08) * pwr;
-        RG.proj.spawnSkillArrow(p, game, dir, def.mult, { poison: poisonDps, poisonDur: def.poisonDur || 5 });
-        break;
-      }
       case 'trap_shot': {
         RG.audio.play('bash');
         const target = findTarget(p, game, 560);
@@ -835,16 +882,6 @@ RG.skill = (function () {
         });
         RG.fx.ring(tx, ty, 18, RG.PAL.combo);
         RG.fx.text(tx, ty - 12, '布置陷阱', RG.PAL.combo, 13, true);
-        break;
-      }
-      case 'storm_volley': {
-        RG.audio.play('bowMulti');
-        const arrows = (def.count || 8) + growthCount(s);
-        for (let i = 0; i < arrows; i++) {
-          const spread = def.spread || Math.PI / 2;
-          const d = dir + (i - (arrows - 1) / 2) * (spread / Math.max(1, arrows - 1));
-          RG.proj.spawnSkillArrow(p, game, d, def.mult, { pierce: true });
-        }
         break;
       }
       case 'arcane_surge': {
@@ -882,7 +919,8 @@ RG.skill = (function () {
         game.skillZones = game.skillZones || [];
         game.skillZones.push({
           kind: 'singularity', x: sx, y: sy, radius: (def.radius || 140) * growthRange(s),
-          pullRadius: (def.pullRadius || def.radius || 140) * growthRange(s), age: 0, dur: 2.2, pullDur: def.pullDur || 1.0, mult: def.mult,
+          pullRadius: (def.pullRadius || def.radius || 300) * growthRange(s),
+          pullSpeed: def.pullSpeed || 260, age: 0, dur: 1.2, pullDur: def.pullDur || 1.0, mult: def.mult,
           power: pwr, pull: true, element: RG.elementOfSkill(def), dead: false, detonated: false
         });
         RG.fx.ring(sx, sy, 24, RG.PAL.epic);
@@ -892,6 +930,7 @@ RG.skill = (function () {
       default:
         break;
     }
+    if (RG.player.onAffinitySkillCast) RG.player.onAffinitySkillCast(p, def, game);
     p._skillPower = 1;
     p._skillElement = 'physical';
     return true;
@@ -899,6 +938,7 @@ RG.skill = (function () {
 
   return {
     addSkill: addSkill, replaceSkill: replaceSkill, cast: cast,
+    triggerAffinityChain: triggerAffinityChain,
     canCast: canCast, update: update, aimDir: aimDir, costKey: costKey, costValue: costValue,
     power: power, cooldown: cooldown, levelUpSkill: levelUpSkill,
     passiveLevel: passiveLevel, levelUpPassive: levelUpPassive, MAX_LV: MAX_LV,

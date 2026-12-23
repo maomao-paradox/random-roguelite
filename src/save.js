@@ -6,6 +6,7 @@ window.RG = window.RG || {};
 
 RG.Save = (function () {
   const KEY = 'rg_roguelite_v1';
+  const RUN_KEY = 'rg_roguelite_run_v1';
 
   const empty = {
     bestWave: 0, bestLevel: 0, totalKills: 0, runs: 0, lastBuild: null,
@@ -222,6 +223,7 @@ RG.Save = (function () {
     out.codex = data.codex;
     out.banned = data.banned;
     write(out);
+    clearRun();
   }
 
   /* ---------- 音效设置（独立 key，避免影响战绩记录） ---------- */
@@ -251,11 +253,151 @@ RG.Save = (function () {
     }
   }
 
+  /* ---------- 单局存档 ----------
+   * 手动存档与开始新波次时刷新。读档只恢复玩家构筑、状态和记录波次，
+   * 不恢复战斗中的敌人、弹体或临时交互界面，随后从该波次正常开战。
+   */
+  function serializeSkillSlot(slot) {
+    if (!slot || !slot.def) return null;
+    const def = slot.def;
+    const assemblyData = def.assembled && RG.Assembly && RG.Assembly.serialize
+      ? RG.Assembly.serialize({ def: def })
+      : null;
+    return {
+      defId: def.id,
+      assembly: assemblyData,
+      timer: Number(slot.timer) || 0,
+      lv: Number(slot.lv) || 1,
+      cdMax: Number(slot.cdMax) || 0,
+      growth: Object.assign({ count: 0, range: 0, duration: 0, hits: 0 }, slot.growth || {})
+    };
+  }
+
+  function serializeRun(game) {
+    if (!game || !game.player) return null;
+    const p = game.player;
+    return {
+      version: 1,
+      savedAt: Date.now(),
+      wave: Math.max(1, Math.floor(Number(game.wave) || 1)),
+      level: Math.max(1, Math.floor(Number(p.level) || 1)),
+      classId: p.classId,
+      modeId: game.modeId,
+      difficultyId: game.difficultyId,
+      kills: Math.max(0, Math.floor(Number(game.kills) || 0)),
+      eliteKills: Math.max(0, Math.floor(Number(game.eliteKills) || 0)),
+      curseEvents: Math.max(0, Math.floor(Number(game.curseEvents) || 0)),
+      bossCycle: Math.max(1, Math.floor(Number(game.bossCycle) || 1)),
+      bossOrder: Array.isArray(game.bossOrder) ? game.bossOrder.slice() : [],
+      routeElite: !!game.routeElite,
+      lastEventId: game.lastEventId || null,
+      bloodRites: Math.max(0, Math.floor(Number(game.bloodRites) || 0)),
+      bloodAltarBroken: !!game.bloodAltarBroken,
+      firstBossDefeated: !!game.firstBossDefeated,
+      player: {
+        sigilId: p.sigil && p.sigil.id ? p.sigil.id : null,
+        base: Object.assign({}, p.base || {}),
+        add: Object.assign({}, p.add || {}),
+        mults: Object.assign({}, p.mults || {}),
+        flags: Object.assign({}, p.flags || {}),
+        stats: {
+          hp: Math.max(0, Number(p.stats && p.stats.hp) || 0),
+          maxHp: Number(p.stats && p.stats.maxHp) || 0,
+          atk: Number(p.stats && p.stats.atk) || 0,
+          defense: Number(p.stats && p.stats.defense) || 0,
+          moveSpeed: Number(p.stats && p.stats.moveSpeed) || 0
+        },
+        levelHp: Number(p.levelHp) || 0,
+        eventMaxHp: Number(p.eventMaxHp) || 0,
+        shopMult: Object.assign({ atk: 1, maxHp: 1, moveSpeed: 1, atkSpeed: 1 }, p.shopMult || {}),
+        exp: Math.max(0, Number(p.exp) || 0),
+        gold: Math.max(0, Number(p.gold) || 0),
+        ceil: Math.max(0, Number(p.ceil) || 0),
+        resource: p.resource ? Object.assign({}, p.resource) : null,
+        rerolls: Math.max(0, Number(p.rerolls) || 0),
+        pos: p.pos ? { x: Number(p.pos.x) || 0, y: Number(p.pos.y) || 0 } : { x: 0, y: 0 },
+        facing: typeof p.facing === 'number' ? p.facing : -Math.PI / 2,
+        elementAffinity: p.elementAffinity && p.elementAffinity.id
+          ? { id: p.elementAffinity.id, source: p.elementAffinity.source || 'saved', acquiredWave: p.elementAffinity.acquiredWave }
+          : null,
+        elementWind: p.elementWind ? Object.assign({}, p.elementWind) : { timer: 0 },
+        curseStacks: Math.max(0, Number(p.curseStacks) || 0),
+        collectibles: (p.collectibles || []).map(function (item) { return item.id; }),
+        curses: (p.curses || []).map(function (item) { return item.id; }),
+        skills: (p.skills || []).map(serializeSkillSlot).filter(function (slot) { return !!slot; }),
+        passives: (p.passives || []).map(function (def) {
+          if (!def) return null;
+          return def.assembled && RG.Assembly && RG.Assembly.serialize
+            ? RG.Assembly.serialize({ def: def })
+            : { defId: def.id };
+        }).filter(function (def) { return !!def; }),
+        passiveLv: Object.assign({}, p.passiveLv || {}),
+        passiveCd: Object.assign({}, p.passiveCd || {}),
+        passiveTimer: Object.assign({}, p.passiveTimer || {}),
+        buff: p.buff ? Object.assign({}, p.buff) : { atkMult: 1, timer: 0 },
+        guardTimer: Number(p.guardTimer) || 0,
+        guardPct: Number(p.guardPct) || 0,
+        slowTimer: Number(p.slowTimer) || 0,
+        slowPct: Number(p.slowPct) || 0,
+        suppress: p.suppress ? Object.assign({}, p.suppress) : null,
+        killSpeedStacks: Number(p.killSpeedStacks) || 0,
+        killSpeedTimer: Number(p.killSpeedTimer) || 0,
+        killGrowth: Object.assign({}, p.killGrowth || {}),
+        adrenalineTimer: Number(p.adrenalineTimer) || 0,
+        comboTimer: Number(p.comboTimer) || 0,
+        iframe: Number(p.iframe) || 0,
+        hpFlash: Number(p.hpFlash) || 0,
+        sigilGuard: Number(p.sigilGuard) || 0,
+        revivesUsed: Number(p.revivesUsed) || 0,
+        nextAttackCrit: !!p.nextAttackCrit,
+        attackTimer: Number(p.attackTimer) || 0
+      }
+    };
+  }
+
+  function saveRun(game) {
+    const snapshot = serializeRun(game);
+    if (!snapshot) return false;
+    try {
+      window.localStorage.setItem(RUN_KEY, JSON.stringify(snapshot));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function loadRun() {
+    try {
+      const raw = window.localStorage.getItem(RUN_KEY);
+      if (!raw) return null;
+      const snapshot = JSON.parse(raw);
+      if (!snapshot || snapshot.version !== 1 || !snapshot.player || !snapshot.classId) return null;
+      snapshot.wave = Math.max(1, Math.floor(Number(snapshot.wave) || 1));
+      return snapshot;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function hasRun() {
+    return !!loadRun();
+  }
+
+  function clearRun() {
+    try {
+      window.localStorage.removeItem(RUN_KEY);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   return {
     load: load, record: record, clear: clear, KEY: KEY,
     shardsFor: shardsFor, unlock: unlock, selectSigil: selectSigil,
     unlockItem: unlockItem, isUnlocked: isUnlocked, getBans: getBans,
     isBanned: isBanned, toggleBan: toggleBan,
-    loadAudio: loadAudio, saveAudio: saveAudio, AUDIO_KEY: AKEY
+    loadAudio: loadAudio, saveAudio: saveAudio, AUDIO_KEY: AKEY,
+    saveRun: saveRun, loadRun: loadRun, hasRun: hasRun, clearRun: clearRun, RUN_KEY: RUN_KEY
   };
 })();
